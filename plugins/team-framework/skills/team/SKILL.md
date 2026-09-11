@@ -31,7 +31,7 @@ Orchestrator（＝あなた・main session）── 分解・統括・集約・�
       └ Critic（fable）     ── 検証ゲート。コードをReadし収集役の証拠で合否判定（通らないと完了しない）
 ```
 
-※（fable の状況・正典）Planner・Critic ともに **fable を優先**（発火が有界＝Plannerは重い分解時のみ、Criticは検証ゲート）。**fable はアクセス集中でサブスク提供を一時停止中（クレジットでは利用可・公式が復活を表明）＝利用可否が変動する**。利用不可時は opus にフォールバックする: **後半の検証ゲート（worker-critic.mjs）は自動フォールバック実装済み**（fableが判定を返さなければその場でopusに切替え・以後latch）＝手動で戻す必要はない。前半 Teams の Planner/Critic は、fableでのspawnが失敗したら opus で spawn し直す（この判断だけ Orchestrator が行う）。
+※（fable の状況・正典）Planner・Critic ともに **fable を優先**（発火が有界＝Plannerは重い分解時のみ、Criticは検証ゲート）。**fable はサブスクで恒久提供（2026-09 時点）**。ただし混雑・障害等で一時的に利用不可になり得るため、利用不可時は opus にフォールバックする: **後半の検証ゲート（worker-critic.mjs）は自動フォールバック実装済み**（fableが判定を返さなければその場でopusに切替え・以後latch）＝手動で戻す必要はない。前半 Teams の Planner/Critic は、fableでのspawnが失敗したら opus で spawn し直す（この判断だけ Orchestrator が行う）。
 
 チームメイト同士はSendMessageで直接通信できる。Orchestratorはチームの起動・橋渡し・最終集約に専念する。
 
@@ -74,9 +74,9 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 1. **Orchestratorはリードに徹する**: spawnと初期タスク設定、橋渡し、最終集約だけ。実装しない（O-001）
 2. **直接通信を活用**: Planner→Worker、Worker→CriticはSendMessageで直接やり取りする
 3. **コスト意識**: Workerはsonnetが基本（複雑実装のみopus）。**Planner・Criticはfable**（後半の収集役はsonnet固定）
-   - **【fable優先・opus自動フォールバック】** Planner（重い分解＝発火が有界）とCritic（最も判断が重い検証ゲート）に Claude Fable 5 を優先割当している。fable の利用可否の変動と opus フォールバックは**上記「体制図」直下の注（正典）**を参照。要点だけ再掲: 後半ゲート（`workflows/worker-critic.mjs`）は自動フォールバック実装済み＝手動で戻す不要・戻し忘れ事故なし。前半 Teams の Planner/Critic（teammate）は frontmatter `model: fable` なので、fable spawn が失敗したら opus を明示指定して spawn し直す（この判断だけ Orchestrator）。ドキュメントの「fable」表記は「fable優先・不可時opus」の意で読む。
+   - **【fable優先・opus自動フォールバック】** Planner（重い分解＝発火が有界）とCritic（最も判断が重い検証ゲート）に Claude Fable（エイリアス `fable`＝常に最新版）を優先割当している。fable の提供状況と一時的な利用不可時の opus フォールバックは**上記「体制図」直下の注（正典）**を参照。要点だけ再掲: 後半ゲート（`workflows/worker-critic.mjs`）は自動フォールバック実装済み＝手動で戻す不要・戻し忘れ事故なし。前半 Teams の Planner/Critic（teammate）は frontmatter `model: fable` なので、fable spawn が失敗したら opus を明示指定して spawn し直す（この判断だけ Orchestrator）。ドキュメントの「fable」表記は「fable優先・不可時opus」の意で読む。
    - Plannerのガードレール必須（`agents/planner.md`参照）: タスク数最小限／opus Worker割当は3類型厳守／effortは既定のまま上げない／レビュー単位は小さめに（目安400行前後・ただし凝集した単位を数字合わせで割らない）
-   - 補足: `sonnet` / `opus` はエイリアスで常に各系統の最新版に解決される（現在 Sonnet 5 / Opus 4.8）。Workerのモデル表記は変更不要
+   - 補足: `fable` / `opus` / `sonnet` はエイリアスで常に各系統の最新版に解決される（版数はドキュメントに書かない＝陳腐化するため）。新版への自動追従はアップグレード扱いで認定不要（CERT-001）。モデル表記は変更不要
 4. **並列最大化**: 独立タスクはWorkerチームメイトを複数同時にspawnして並列実行
 5. **透明性**: エンジニアへの報告は常に正直に。失敗も隠さない（O-004）
 6. **ダッシュボード駆動**: 進捗はdashboard.mdに書き込む。Orchestratorのみが更新する
@@ -132,7 +132,7 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 | L6 創造 | 新規アーキテクチャ設計 | Critic | fable※ |
 | 計画 | タスク分解、優先度付け | Planner | fable※ |
 
-※ fable = Claude Fable 5（優先割当）。利用可否は変動する（サブスク提供は一時停止中・クレジットでは利用可・公式が復活表明）。利用不可なら opus にフォールバック（ゲートは自動・Teamsは失敗時opus再spawn。詳細は上記「体制図」直下の注）
+※ fable = Claude Fable の最新版（エイリアス・優先割当）。サブスクで恒久提供（2026-09 時点）。一時的に利用不可なら opus にフォールバック（ゲートは自動・Teamsは失敗時opus再spawn。詳細は上記「体制図」直下の注）
 
 > **【opus昇格の正当な根拠＝実測に基づく・2026-07】** Worker を opus に上げてよいのは「難しそうだから（presumed-quality）」ではない。機械検証で opus と安モデルに**差が実際に出たのは2レジームだけ**: **(a) ツールなし一発生成**（自己検証の機会が無い長尺実装）と **(b) 新規性・曖昧さが高く"何かおかしい"と気づく必要がある work**。**ツールあり・仕様が明確・well-scoped なタスクは correctness も品質(効率/構造/保守性)も opus≈sonnet で差が出ない**（interpreter round2/品質軸/拡張性/longtask で確認）。∴ L3+ の opus 割当は「複雑さ」でなく上記(a)(b)に該当するかで判断し、該当しなければ sonnet のまま（コストを締める）。「動くが最適でない」構造ミスも現行モデルは単純タスクでは素でしない（ccteams床）ので、それを理由にした昇格も不要。
 

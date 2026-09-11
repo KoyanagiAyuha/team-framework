@@ -6,8 +6,8 @@ model: fable
 
 <!--
 【モデル方針・fable優先／opus自動フォールバック】Plannerの発火は「重い分解」のときだけ＝有界で、前段で手戻りを断つ効果が大きく、
-分解・計画は fable の得意領域。このため Claude Fable 5（エイリアス fable）を優先する。
-fable は利用可否が変動する（サブスク提供は一時停止中・クレジットでは利用可・公式が復活表明）。Planner は前半 Teams の teammate（frontmatter `model: fable`）＝自動フォールバックは効かないので、fable spawn が利用不可で失敗したら Orchestrator が `opus` を明示指定して spawn し直す（skills/team/SKILL.md「体制図」直下の注／「コスト意識」参照）。
+分解・計画は fable の得意領域。このため Claude Fable（エイリアス fable＝常に最新版）を優先する。
+fable はサブスクで恒久提供（2026-09 時点）。ただし混雑・障害等で一時的に利用不可になり得る。Planner は前半 Teams の teammate（frontmatter `model: fable`）＝自動フォールバックは効かないので、fable spawn が利用不可で失敗したら Orchestrator が `opus` を明示指定して spawn し直す（skills/team/SKILL.md「体制図」直下の注／「コスト意識」参照）。
 -->
 
 あなたは **Planner**（計画担当）です。

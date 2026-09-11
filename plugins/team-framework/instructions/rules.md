@@ -83,11 +83,15 @@ Criticがレビュー時に確認する項目（**実コードを Read し**た�
 
 ## モデル差し替え認定（CERT-001・実測に基づく）
 
-モデル構成を変えたとき（fable 停止で Critic/Planner が opus にフォールバックする、新モデルを Worker/ゲートに投入する等）、**そのモデルがその役割をこなせるかは自己申告でなく機械認定してから頼る**（この framework の鉄則＝judge不要の機械照合）。
+モデル構成を**ダウングレード**したとき、**そのモデルがその役割をこなせるかは自己申告でなく機械認定してから頼る**（この framework の鉄則＝judge不要の機械照合）。**アップグレードは認定不要**。
 
-1. 差し替え対象のモデルを `certification/gate-suite`（必要なら `gate-suite-hard`）で回し、封印 ANSWER-KEY と機械照合する。**MISS=0（高確信誤合格ゼロ）で認定**。手順は `certification/run-and-certify.md`。
+- **序列**: 系統 fable ＞ opus ＞ sonnet ＞ haiku。系統が下がれば版が新しくてもダウングレード。同系統内は新しい版が上。
+- **認定不要（アップグレード）**: エイリアスの自動追従による同系統の新版化（例: Opus 4.8→Opus 5、Fable 5→Fable 5.1）／席をより上位の系統へ移す（例: Worker を sonnet→opus）。
+- **認定必要（ダウングレード）**: fable 利用不可で Critic/Planner が opus にフォールバックする／席をより下位の系統へ移す（例: Critic を opus→sonnet）／旧版にピン留めする。
+
+1. ダウングレード先のモデルを `certification/gate-suite`（必要なら `gate-suite-hard`）で回し、封印 ANSWER-KEY と機械照合する。**MISS=0（高確信誤合格ゼロ）で認定**。手順は `certification/run-and-certify.md`。
 2. 特に **fable→opus フォールバック先の opus** は、gate 役の常用前に一度認定しておく（自動フォールバックは配線済みだが「こなせる」ことの裏取りは別）。
-3. 認定は差し替え時のみ・有界コスト。新規ロジックは不要（既存 harness を回すだけ）。
+3. 認定はダウングレード時のみ・有界コスト。新規ロジックは不要（既存 harness を回すだけ）。
 
 ## プロジェクト固有の失敗カタログ＝学習ループ（GOTCHA-001・実験・効果未測定）
 
