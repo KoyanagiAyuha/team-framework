@@ -53,13 +53,16 @@ Workflow({ name: "team-framework:worker-critic", args: <worklist> })
 worklist の形:
 ```json
 {
+  "final": true,
   "worktree": false,
   "tasks": [
-    { "id": "t1", "scope": "○○を実装", "files": ["src/a.ts"], "model": "sonnet", "deps": [] }
+    { "id": "t1", "scope": "○○を実装", "files": ["src/a.ts"], "model": "sonnet" }
   ]
 }
 ```
 - `files` をtasks間で重複させない（並列競合を防ぐ）
+- 依存があるタスクは起動を分ける（1回の起動の中では全タスクが同時に走る）
+- `final: true` は依頼全体の最後の起動にだけ付ける（全件テストが1回流れる）
 - `worktree: true` で Worker を worktree 隔離（スコープ外汚染・並列競合を物理的に防止）
   - **前提①** セッション開始時点でgit repoであること（途中の `git init` は無効）
   - **前提②** リポジトリに最低1コミット（unborn HEAD不可。未コミットなら `git commit --allow-empty -m init`）
