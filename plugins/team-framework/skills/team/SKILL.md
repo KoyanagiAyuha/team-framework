@@ -89,8 +89,9 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 - **計画の残りは自動で続ける**: 依頼や合意済みの計画に含まれるタスクは、1つ終わったら次に着手する。並行できるものは並行する。
 - **曖昧さ・設計の分かれ目**: 推奨案を自分で選んで進め（難しければ Critic に相談）、選んだ理由と他の案を「判断したこと」として完了報告に書く。あとから変えられる判断で人を待たない。
 - **不合格**: `failed` は issues を scope に足して自動で再実行する。`flagged` は再計画して再実行する。上限は `instructions/rules.md` のリトライポリシー。
-- **全件テスト**: 返り値の `regression.status` が `passed` か `no-tests` になるまで完了にしない。
-  - `failed`: 直して再実行する。変更前のコードでも落ちると確かめたテストだけは除外してよい（報告に書く）
+- **全件テストは依頼全体の最後に1回**: 途中の実行では関係するテストだけを流す。残りの作業がこれで最後という実行にだけ worklist の `final: true` を付ける。`regression.status` が `passed` か `no-tests` になるまで、完了報告もpushもしない。
+  - `deferred`: まだ全件を流していない。途中の実行ならそのまま次へ進む。もう実装が残っていなければ、全件を1回流す
+  - `failed`: 落ちたテストに絞って直し、直しきってから全件をもう1回流す。変更前のコードでも落ちると確かめたテストだけは除外してよい（報告に書く）
   - `pending-merge`（worktree時）/ `skipped` / `unknown`: 変更を取り込んだあとに全件を1回流す
 - **待ち時間を作らない**: 長い処理はバックグラウンドで流し、その間に独立した作業を進める。
 
@@ -169,6 +170,7 @@ Workflow({ scriptPath: "~/.claude/workflows/worker-critic.mjs", args: <worklist>
 worklist の契約（前半が満たす）:
 ```json
 {
+  "final": false,
   "worktree": false,
   "tasks": [
     { "id": "t1", "scope": "○○を実装する", "files": ["src/a.ts"], "model": "sonnet", "deps": [] }
@@ -176,7 +178,7 @@ worklist の契約（前半が満たす）:
 }
 ```
 - `files` をtasks間で重複させない（競合回避）
-- **テストの範囲**: タスクごとには関係するテストだけを流し、全件は全タスク合格後に1回だけ流す。コマンドが分かっていれば、タスクの `testCommand` と worklist 直下の `fullTestCommand` で指定する（どちらも任意）
+- **テストの範囲**: タスクごとには関係するテストだけを流し、全件は `final: true` を付けた最後の実行でだけ1回流す。コマンドが分かっていれば、タスクの `testCommand` と worklist 直下の `fullTestCommand` で指定する（どちらも任意）
 - **検証ゲートの強度** は任意の `gate` フィールドで指定できる: `"normal"`（既定・Critic1回）／`"strict"`（**高stakes用**＝多視点の独立検証3レンズ〈仕様適合・安全性・独立再導出〉を並列に回し、全レンズ合格時のみpassのfail-closed集約）。**`"none"` は存在しない**（検証は非オプション）。乱発せず、課金・破壊的変更・認証など「間違えたら回収不能」なタスクにだけ `strict` を付ける。
 - **git管理下のプロジェクトでは `worktree: true`** を付けるとWorkerをworktree隔離で走らせ、スコープ外汚染・並列競合を物理的に防ぐ。非git環境では `false`（または省略）
 - **【worktree:true の前提①】セッション開始時点で git repo であること。** ハーネスのworktree機構はgit判定をセッション開始時に固定するため、**非gitディレクトリで起動したセッションは途中で `git init` しても隔離worktreeを作れない**（`Cannot create agent worktree: not in a git repository`）。→ git管理下のプロジェクトでセッションを開始する。

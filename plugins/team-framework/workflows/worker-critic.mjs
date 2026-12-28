@@ -24,6 +24,7 @@
 //
 // worklist の形（前半が満たすべき契約）:
 //   {
+//     final: false,                // 依頼全体の最後の実行だけ true。全タスク合格後に全件テストを1回流す（省略時は流さず regression.status='deferred'）
 //     worktree: false,             // true かつ git管理下なら Worker を worktree 隔離で実行（スコープ外汚染・並列競合を防ぐ）
 //     tasks: [
 //       {
@@ -52,7 +53,7 @@ export const meta = {
     { title: 'Worker', detail: 'Workerが各タスクをスコープ内で並列実装' },
     { title: 'Collect', detail: '収集役がテスト/tscを実行し証拠を機械的に圧縮（判断ゼロ）', model: 'sonnet' },
     { title: 'Critic', detail: 'Criticが各成果物を敵対的に検証（合格まで通さない関門）', model: 'fable→opus' },
-    { title: 'Regression', detail: '全タスク合格後に全件テストを1回だけ実行', model: 'sonnet' },
+    { title: 'Regression', detail: '依頼全体の最後（final:true）だけ、全件テストを1回実行', model: 'sonnet' },
   ],
 }
 
@@ -287,7 +288,7 @@ const results = await pipeline(
         '着手前（GOTCHA-001・任意）: リポジトリに `.claude/team-gotchas.md` があれば Read し、**担当ファイルの scope に一致する項目だけ**目を通す（このコードベース固有の落とし穴カタログ）。無ければ何もしない・カタログ全体を前提にしない。',
         '自己検証（完了前に必ず／`worker-self-verification` skill の要領）: (i) 依頼者の受け入れ例は逐語でテスト化したか、(ii) 「必ず/最小/N未満では起きない」等、実際に走査していない範囲を断言していないか（断言するなら確かめた範囲に閉じる）。green は Class A（仕様の例）で立っているか Class B（自作テスト）だけかを一度問うこと。',
         UNATTENDED,
-        'テストは担当の変更に関係するものだけを流す。全件テストは全タスクの合格後にパイプラインが1回だけ流すので、ここでは流さない。',
+        'テストは担当の変更に関係するものだけを流す。全件テストは依頼全体の最後に1回だけ別途流すので、ここでは流さない。落ちたら直し、そのテストだけを流し直す。',
         LONG_TEST,
         worklist.worktree
           ? '完了後 `git rev-parse --show-toplevel` を実行し、その絶対パスを worktreeRoot に必ず入れること（後続の検証がこのツリーを読む）。'
@@ -387,7 +388,7 @@ const results = await pipeline(
         rootHint(impl.worktreeRoot || ''),
         '【最重要】Workerの自己申告（要約）を鵜呑みにするな。下記の検証対象ファイルを必ず Read し、コードを根拠に裏取りして判定すること。',
         '【テストは再実行しない】テスト/型検査は収集役が実行済み（下記の証拠を使う）。フルスイートの再実行はするな。文脈上どうしても要る場合のみ、的を絞ったコマンドを `| tail -40` 等のフィルタ付きで最小限実行してよい。',
-        'テストの証拠は、このタスクに関係する範囲のもの。全件テストは全タスク合格後に別途1回流すので、全件を流していないことを不合格の理由にしない。ただし関係するテストが明らかに漏れていれば issues で指摘する。',
+        'テストの証拠は、このタスクに関係する範囲のもの。全件テストは依頼全体の最後に別途1回流すので、全件を流していないことを不合格の理由にしない。ただし関係するテストが明らかに漏れていれば issues で指摘する。',
         UNATTENDED,
         '観点: 機能性 / 既存パターンとの一貫性 / 秘密情報ハードコード等の安全性 / テスト / 型安全性(any禁止) / 過剰設計でないか。',
         '',
@@ -426,11 +427,13 @@ if (droppedAll) {
 
 // ---- 全件テスト（最後に1回だけ）----
 // タスクごとに全件を流すと、同じ長いテストが Worker・収集役ぶん重複する（実測: 22分×複数回）。タスク単位は関係する
-// テストだけにし、全体への影響はここで1回確かめる。流すのは全タスク合格時だけ（不合格があれば直して再実行するため）。
+// テストだけにし、全体への影響は依頼全体の最後に1回確かめる。
+// 直しを何回かに分けて回すと実行ごとに全件が流れてしまうので、final:true の実行で、かつ全タスク合格時だけ流す。
 // worktree 時は変更が別々のツリーにあり、取り込む前に流しても意味がないので Orchestrator に任せる。
-// status: passed / failed / no-tests / unknown(収集役が落ちた) / skipped(不合格あり) / pending-merge(worktree)
+// status: passed / failed / no-tests / unknown(収集役が落ちた) / skipped(不合格あり) / deferred(最後の実行ではない) / pending-merge(worktree)
 async function runRegression() {
   if (passed.length !== worklist.tasks.length) return { status: 'skipped' }
+  if (!worklist.final) return { status: 'deferred' }
   if (worklist.worktree) return { status: 'pending-merge' }
   const r = await agent(
     [
