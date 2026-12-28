@@ -88,7 +88,8 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 
 - **計画の残りは自動で続ける**: 依頼や合意済みの計画に含まれるタスクは、1つ終わったら次に着手する。並行できるものは並行する。
 - **曖昧さ・設計の分かれ目**: 推奨案を自分で選んで進め（難しければ Critic に相談）、選んだ理由と他の案を「判断したこと」として完了報告に書く。あとから変えられる判断で人を待たない。
-- **不合格**: `failed` は issues を scope に足して自動で再実行する。`flagged` は再計画して再実行する。上限は `instructions/rules.md` のリトライポリシー。
+- **不合格**: ワークフローの中で、指摘を渡した直しが最大2回まで自動で回る（`worktree: true` では回らない）。それでも `failed` で戻ったら、`attempts`（各回の指摘）を見て、指摘が誤っていないか・分け方が悪くないかを判断してから再計画する。同じ内容でそのまま再実行しない。`fixableInScope: false` は担当ファイルの中だけでは直せないもの（担当外の変更・削除・環境の用意が要る）なので、`files` を広げるなどして組み直す。`fixAborted` は直しの途中で落ちたもので、再実行してよい。`flagged` は再計画して再実行する。上限は `instructions/rules.md` のリトライポリシー。
+- **担当外で見つかった課題**: `outOfScope` と、`notes` の「担当外:」は、依頼の範囲内なら次のタスクにし、範囲外なら完了報告に書く。
 - **結果なし**: `dropped` に載ったタスクは結果を返さずに落ちている。未実施として再実行する。
 - **全件テストは依頼全体の最後に1回**: 途中の実行では関係するテストだけを流す。残りの作業がこれで最後という実行にだけ worklist の `final: true` を付ける。`regression.status` が `passed` か `no-tests` になるまで、完了報告もpushもしない。
   - `deferred`: まだ全件を流していない。途中の実行ならそのまま次へ進む。もう実装が残っていなければ、`{ "final": true, "tasks": [] }` で起動して全件だけを流す
@@ -111,7 +112,7 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 - **前半（Teams）**: 要求を分析。重ければPlannerをspawnして分解、設計の難所は**着手前に**Criticに相談（コードが無い段階＝fableを最も安く使える）。出力は**確定した worklist（構造化）**
 - **後半（Workflow）**: worklist を args に渡して worker-critic.js を起動。`Worker → 収集役 → Critic ゲート` を並列パイプラインで回す（収集役がテスト/tscを圧縮し、Criticはコードを読んで証拠で判定）
 - **エスケープ弁**: 検証ゲートが `needsRedesign=true`（設計やり直し）、または `confidence=低`（判定に自信なし）を返したら、その item を前半（Teams）に戻して再計画する。粒度の安全弁（約1800行＝1パスで読み切れない容量）超による差し戻しも同じ経路——自然な継ぎ目で割り直して worklistを更新し後半を再実行する（目安400行超は差し戻さず助言のみ）
-- **学習ループ（GOTCHA-001・実験）**: 後半の返り値で `failed`/`flagged` item に `repoSpecific:true` が付いていたら、その却下は**このリポジトリ固有の落とし穴**。skill [[project-gotchas]] に従い `.claude/team-gotchas.md` に「症状→根本→一手」で1項目追記する（汎用的失敗は追記しない）。次回以降、担当ファイルの scope に一致する Worker がそれを参照する。効果は未測定＝実験運用。
+- **学習ループ（GOTCHA-001・実験）**: 後半の返り値の item か、その `attempts`（直して合格したものも含む）に `repoSpecific:true` が付いていたら、その却下は**このリポジトリ固有の落とし穴**。skill [[project-gotchas]] に従い `.claude/team-gotchas.md` に「症状→根本→一手」で1項目追記する（汎用的失敗は追記しない）。次回以降、担当ファイルの scope に一致する Worker がそれを参照する。効果は未測定＝実験運用。
 
 > 段階運用: まず後半だけWorkflow化し、前半は軽ければOrchestratorが兼ねる。分解が重くなったらPlannerをspawnする。
 
