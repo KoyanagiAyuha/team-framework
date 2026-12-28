@@ -5,6 +5,7 @@
 //   Worker   … 隔離コンテキストで各タスクを並列実装（subagent）
 //   収集役   … 判断ゼロ。テスト/tsc を実行し「証拠」を機械的に集めて圧縮する（sonnet固定）
 //   Critic   … 各成果物を敵対的に検証。通らないと完了にならない関門（fable）
+//   不合格なら、指摘を渡して Worker→収集→Critic をもう一度回す（最大 MAX_FIX 回。worktree 時は回さない）
 //
 // この後半は前半（Agent Teams = Orchestrator/Planner/Critic相談）の成果物 "worklist" を入力に取る。
 // 動的に分解した worklist を、ここで決定論的に流す ＝「動的にスカウト→決定論パイプライン」。
@@ -67,8 +68,8 @@ const CRITIC_FALLBACK = 'opus' // fable利用不可時のフォールバック�
 let fableUnavailable = false // 一度fableが判定を返さなかったら以後はopus直行にラッチ
 
 // Criticゲート1item分の呼び出し。fable優先・失敗時はopusへ自動フォールバック。
-async function criticAgent(promptStr, task) {
-  const base = { label: `Critic:${task.id}`, phase: 'Critic', schema: VERDICT }
+async function criticAgent(promptStr, task, label) {
+  const base = { label, phase: 'Critic', schema: VERDICT }
   const preferred = task.criticModel || CRITIC_MODEL
   // 明示上書きが fable 以外なら、その指定を素直に使う（フォールバックは fable のときだけ働く）。
   if (preferred !== 'fable') return agent(promptStr, { ...base, model: preferred })
@@ -93,13 +94,14 @@ const STRICT_LENSES = [
 // 検証ゲート1item分。gate!=="strict" は従来どおり Critic 1回。gate==="strict" は多視点3レンズを並列に回し、
 // 保守的に集約する（fail-closed: 全レンズが判定を返し全員okのときだけ合格。1レンズでも根拠ある不合格／判定未完なら不合格）。
 // strict は検証を"足す"だけで「検証は非オプション」の不変条件を壊さない（床=normalは動かさず上に積む）。高stakesタスク用。
-async function runGate(criticPrompt, task) {
-  if (task.gate !== 'strict') return criticAgent(criticPrompt, task)
+async function runGate(criticPrompt, task, label) {
+  if (task.gate !== 'strict') return criticAgent(criticPrompt, task, label)
   const verdicts = await parallel(
     STRICT_LENSES.map((lens) => () =>
       criticAgent(
         `${criticPrompt}\n\n【strictゲート・多視点検証】あなたの担当レンズ=${lens.focus}\nこの1レンズの観点だけで独立に判定する。自分のレンズで根拠ある欠陥（file:line/実測挙動）を見つけたら遠慮なく ok=false。根拠のない直感では落とさない。`,
-        { ...task, id: `${task.id}:${lens.key}` },
+        task,
+        `${label}:${lens.key}`,
       ),
     ),
   )
@@ -112,6 +114,7 @@ async function runGate(criticPrompt, task) {
   const ok = missing.length === 0 && failing.length === 0 // 全レンズが判定を返し全員okのときだけ合格
   const needsRedesign = present.some((g) => g.v.needsRedesign)
   const repoSpecific = present.some((g) => g.v.repoSpecific) // GOTCHA-001: いずれかのレンズが固有理由なら立てる
+  const fixableInScope = failing.length > 0 && failing.every((g) => g.v.fixableInScope !== false)
   const minRank = present.length ? Math.min(...present.map((g) => confRank[g.v.confidence] || 2)) : 1
   const confidence = ok ? rankConf[minRank] : rankConf[Math.min(minRank, 2)] // 不合格/未完で「高」は名乗らせない
   const issues = [
@@ -123,7 +126,7 @@ async function runGate(criticPrompt, task) {
     (missing.length ? `・${missing.length}レンズ未完` : '') +
     (failing.length ? `・不合格レンズ: ${failing.map((g) => g.lens).join(',')}` : '') +
     '（fail-closed: 全レンズ合格時のみpass）'
-  return { ok, needsRedesign, repoSpecific, confidence, summary, issues }
+  return { ok, needsRedesign, repoSpecific, fixableInScope, confidence, summary, issues }
 }
 
 // 収集役は判断ゼロのシェル作業なので最も安いモデル・低effortで固定する（判定はしない）。
@@ -282,6 +285,7 @@ const VERDICT = {
     confidence: { type: 'string', enum: ['高', '中', '低'] },
     summary: { type: 'string' },
     issues: { type: 'array', items: { type: 'string' }, description: '問題点と改善案' },
+    fixableInScope: { type: 'boolean', description: '不合格のとき必須。担当ファイルの変更だけで全部直せるならtrue。担当外の変更・ファイルの削除・環境の用意が要るならfalse（自動の直しに回さない）' },
     repoSpecific: { type: 'boolean', description: '却下理由がこのリポジトリ固有（汎用バグでなく「このプロジェクトでは X が Y を壊す」型）ならtrue。GOTCHA-001の学習ループ用——Orchestratorが .claude/team-gotchas.md に追記する手がかり。汎用的な失敗ならfalse。' },
   },
   required: ['ok', 'needsRedesign', 'confidence', 'summary'],
@@ -367,149 +371,202 @@ function classifyChanges(task, impl, evidence) {
   }
 }
 
-// ---- パイプライン: itemごとに「Worker→収集→Critic」を独立して流す（ステージ間バリアなし）----
-const results = await pipeline(
-  worklist.tasks,
+// ---- 1タスク分の「Worker→収集→Critic」----
+// prior: 直しの回だけ渡る { impl, issues }。round は 1 始まり（1=初回）。
+const tag = (name, task, round) => `${name}:${task.id}${round > 1 ? `#${round}` : ''}`
 
-  // ステージ1: Worker（実装）
-  (task) =>
-    agent(
-      [
-        'あなたは Worker。指示されたスコープ内で最高品質の実装を行い、変更点を返せ。',
-        `タスクID: ${task.id}`,
-        `スコープ: ${task.scope}`,
-        `対象ファイル: ${(task.files || []).join(', ') || '(指定なし)'}`,
-        '制約: スコープ外のファイルは作らない・触らない。設計判断が割れる箇所は勝手に決めず outOfScope に記す。',
-        '着手前（GOTCHA-001・任意）: リポジトリに `.claude/team-gotchas.md` があれば Read し、**担当ファイルの scope に一致する項目だけ**目を通す（このコードベース固有の落とし穴カタログ）。無ければ何もしない・カタログ全体を前提にしない。',
-        '自己検証（完了前に必ず／`worker-self-verification` skill の要領）: (i) 依頼者の受け入れ例は逐語でテスト化したか、(ii) 「必ず/最小/N未満では起きない」等、実際に走査していない範囲を断言していないか（断言するなら確かめた範囲に閉じる）。green は Class A（仕様の例）で立っているか Class B（自作テスト）だけかを一度問うこと。',
-        UNATTENDED,
-        'テストは担当の変更に関係するものだけを流す。全件テストは依頼全体の最後に1回だけ別途流すので、ここでは流さない。落ちたら直し、そのテストだけを流し直す。',
-        LONG_TEST,
-        worklist.worktree
-          ? '完了後 `git rev-parse --show-toplevel` を実行し、その絶対パスを worktreeRoot に必ず入れること（後続の検証がこのツリーを読む）。'
-          : 'worktreeRoot は空文字でよい。',
-      ].join('\n'),
-      { label: `Worker:${task.id}`, phase: 'Worker', model: task.model || 'sonnet', schema: OUTPUT, ...isoOpt },
-    ),
+// ステージ1: Worker（実装）
+const runWorker = (task, prior, round) =>
+  agent(
+    [
+      'あなたは Worker。指示されたスコープ内で最高品質の実装を行い、変更点を返せ。',
+      `タスクID: ${task.id}`,
+      `スコープ: ${task.scope}`,
+      `対象ファイル: ${(task.files || []).join(', ') || '(指定なし)'}`,
+      ...(prior
+        ? [
+            '【直しの回】前回の実装は作業ツリーに残っている。作り直さず、`git diff` で今の状態を見てから、次の不合格の指摘を直す。',
+            ...prior.issues.map((s, i) => `指摘${i + 1}: ${s}`),
+            '指摘は例示と見なす。同じ型の箇所を自分で grep して担当ファイル内は全部直し、検索語と件数を summary に書く。担当外にあれば触らず outOfScope に書く。指摘が誤りだと思う、または直せない場合は、その指摘だけ変えずに根拠を summary に書く。「担当外:」と付いた指摘は直さない。自分が担当外の既存ファイルを書き換えていた場合だけは、その変更を編集で元に戻す。',
+          ]
+        : []),
+      '制約: スコープ外のファイルは作らない・触らない。設計判断が割れる箇所は勝手に決めず outOfScope に記す。',
+      '着手前（GOTCHA-001・任意）: リポジトリに `.claude/team-gotchas.md` があれば Read し、**担当ファイルの scope に一致する項目だけ**目を通す（このコードベース固有の落とし穴カタログ）。無ければ何もしない・カタログ全体を前提にしない。',
+      '自己検証（完了前に必ず／`worker-self-verification` skill の要領）: (i) 依頼者の受け入れ例は逐語でテスト化したか、(ii) 「必ず/最小/N未満では起きない」等、実際に走査していない範囲を断言していないか（断言するなら確かめた範囲に閉じる）。green は Class A（仕様の例）で立っているか Class B（自作テスト）だけかを一度問うこと。',
+      UNATTENDED,
+      'テストは担当の変更に関係するものだけを流す。全件テストは依頼全体の最後に1回だけ別途流すので、ここでは流さない。落ちたら直し、そのテストだけを流し直す。',
+      LONG_TEST,
+      worklist.worktree
+        ? '完了後 `git rev-parse --show-toplevel` を実行し、その絶対パスを worktreeRoot に必ず入れること（後続の検証がこのツリーを読む）。'
+        : 'worktreeRoot は空文字でよい。',
+    ].join('\n'),
+    { label: tag('Worker', task, round), phase: 'Worker', model: task.model || 'sonnet', schema: OUTPUT, ...isoOpt },
+  )
 
-  // ステージ2: 機械収集（判断ゼロ・sonnet固定）。テスト/tsc を実行し圧縮して証拠化する。
-  (impl, task) => {
-    if (!impl) return null // Worker が落ちた item はここで終了
-    const root = impl.worktreeRoot || ''
-    return agent(
-      [
-        'あなたは収集役。合否判定は一切しない。指示されたコマンドを実行し、結果を機械的に圧縮して返すだけ。',
-        rootHint(root),
-        UNATTENDED,
-        `タスクID: ${task.id}`,
-        `Workerが変更したと申告したファイル: ${(impl.changedFiles || []).join(', ') || '(なし)'}`,
-        `スコープとして許可されたファイル: ${(task.files || []).join(', ') || '(指定なし)'}`,
-        '',
-        'やること（判断せず機械的に）:',
-        '1. `git -c core.quotepath=false status --porcelain -uall` で実際に変更/追加されたファイルを列挙し actualChangedFiles に入れる（どのタスクの変更かは判断しない。全部入れる）。',
-        '   ※ status がクリーンなのに Worker が変更を報告している場合は、Worker がコミットしてしまった可能性。`git log --oneline -5` を見て base からのコミットがあれば、その差分（`git diff <base>..HEAD --numstat` 等）で actualChangedFiles / totalNewLines を拾うこと。',
-        '2. totalNewLines には「このタスクの担当ファイル（上記の"許可されたファイル"）」の追加/新規行だけを数える。**作業ツリー全体の未コミットdiffで測ってはいけない**——他タスク由来や既存の未コミットの塊を巻き込むと、分割しても数値が縮まず粒度ゲートが空転する。task.files のパスに限定して数える（例: `git diff --numstat -- <許可されたファイルのパス...>` の追加行合計＋未追跡の新規ファイルは `wc -l` で全行を数える）。※ index を汚さないため `git add -N` は使わない（未追跡ファイルは wc -l で足りる）。task.files が未指定のときだけ actualChangedFiles を対象にする。',
-        task.testCommand
-          ? `3. プロジェクトの型検査（あれば）と、このタスクのテスト \`${task.testCommand}\` を実行する。`
-          : '3. プロジェクトの型検査（あれば）と、**変更に関係するテストだけ**を実行する。関係するテスト＝変更されたテストファイル＋変更されたモジュールを参照しているテスト＋変更された関数の呼び出し元のテスト（grep で探す）。1つも見つからないときだけ全件を流す。テストが無ければ実行不要。',
-        `   ${LONG_TEST}`,
-        '4. 各コマンドについて command と exitCode（生値。0=成功）を記録する。失敗（exit≠0）のときだけ failureExcerpt に「関連する失敗箇所」を抜粋する。',
-        '',
-        `圧縮ルール: 生出力を丸ごと入れるな。failureExcerpt は1コマンド ${MAX_FAILURE_EXCERPT} 文字以内、失敗の核心（エラー行・失敗アサーション）に絞る。成功したコマンドの出力は入れない（exitCode=0だけで十分）。`,
-        'exitCode は絶対に生値を通すこと（要約で歪めない）。',
-      ].join('\n'),
-      { label: `Collect:${task.id}`, phase: 'Collect', model: COLLECTOR_MODEL, effort: 'low', schema: EVIDENCE },
-    ).then((evidence) => ({ impl, evidence }))
-  },
+// ステージ2: 機械収集（判断ゼロ・sonnet固定）。テスト/tsc を実行し圧縮して証拠化する。
+const runCollect = (impl, task, round) => {
+  const root = impl.worktreeRoot || ''
+  return agent(
+    [
+      'あなたは収集役。合否判定は一切しない。指示されたコマンドを実行し、結果を機械的に圧縮して返すだけ。',
+      rootHint(root),
+      UNATTENDED,
+      `タスクID: ${task.id}`,
+      `Workerが変更したと申告したファイル: ${(impl.changedFiles || []).join(', ') || '(なし)'}`,
+      `スコープとして許可されたファイル: ${(task.files || []).join(', ') || '(指定なし)'}`,
+      '',
+      'やること（判断せず機械的に）:',
+      '1. `git -c core.quotepath=false status --porcelain -uall` で実際に変更/追加されたファイルを列挙し actualChangedFiles に入れる（どのタスクの変更かは判断しない。全部入れる）。',
+      '   ※ status がクリーンなのに Worker が変更を報告している場合は、Worker がコミットしてしまった可能性。`git log --oneline -5` を見て base からのコミットがあれば、その差分（`git diff <base>..HEAD --numstat` 等）で actualChangedFiles / totalNewLines を拾うこと。',
+      '2. totalNewLines には「このタスクの担当ファイル（上記の"許可されたファイル"）」の追加/新規行だけを数える。**作業ツリー全体の未コミットdiffで測ってはいけない**——他タスク由来や既存の未コミットの塊を巻き込むと、分割しても数値が縮まず粒度ゲートが空転する。task.files のパスに限定して数える（例: `git diff --numstat -- <許可されたファイルのパス...>` の追加行合計＋未追跡の新規ファイルは `wc -l` で全行を数える）。※ index を汚さないため `git add -N` は使わない（未追跡ファイルは wc -l で足りる）。task.files が未指定のときだけ actualChangedFiles を対象にする。',
+      task.testCommand
+        ? `3. プロジェクトの型検査（あれば）と、このタスクのテスト \`${task.testCommand}\` を実行する。`
+        : '3. プロジェクトの型検査（あれば）と、**変更に関係するテストだけ**を実行する。関係するテスト＝変更されたテストファイル＋変更されたモジュールを参照しているテスト＋変更された関数の呼び出し元のテスト（grep で探す）。1つも見つからないときだけ全件を流す。テストが無ければ実行不要。',
+      `   ${LONG_TEST}`,
+      '4. 各コマンドについて command と exitCode（生値。0=成功）を記録する。失敗（exit≠0）のときだけ failureExcerpt に「関連する失敗箇所」を抜粋する。',
+      '',
+      `圧縮ルール: 生出力を丸ごと入れるな。failureExcerpt は1コマンド ${MAX_FAILURE_EXCERPT} 文字以内、失敗の核心（エラー行・失敗アサーション）に絞る。成功したコマンドの出力は入れない（exitCode=0だけで十分）。`,
+      'exitCode は絶対に生値を通すこと（要約で歪めない）。',
+    ].join('\n'),
+    { label: tag('Collect', task, round), phase: 'Collect', model: COLLECTOR_MODEL, effort: 'low', schema: EVIDENCE },
+  )
+}
 
-  // ステージ3: Critic ゲート（前ステージの {impl, evidence} と元 task を受け取る）
-  (prev, task) => {
-    if (!prev || !prev.impl) return null // 前段が落ちた item は終了
-    const { impl, evidence } = prev
+// ステージ3: Critic ゲート
+const runReview = (impl, evidence, task, prior, round) => {
+  const lines = typeof evidence?.totalNewLines === 'number' ? evidence.totalNewLines : null
 
-    const lines = typeof evidence?.totalNewLines === 'number' ? evidence.totalNewLines : null
-
-    // 粒度背圧（②）— ハード安全弁のみブロック。HARD_MAX_LINES超は「1パスで読み切れない容量」なので
-    // fable を呼ぶ前に差し戻す（設計判断ではなく容量の話。トークンも節約）。行数を数字合わせで割るのでなく
-    // 自然な継ぎ目で分割するよう促す。
-    if (lines !== null && lines > HARD_MAX_LINES) {
-      const verdict = {
-        ok: false,
-        needsRedesign: true,
-        confidence: '高',
-        summary: `検証対象が ${lines} 行で安全弁 ${HARD_MAX_LINES} 行を超過。1回のfableパスでは読み切れない容量のため、自然な継ぎ目でタスクを分割して再計画すること。`,
-        issues: [`totalNewLines=${lines} > HARD_MAX_LINES=${HARD_MAX_LINES}（容量オーバー）。凝集した単位を数字合わせで割らず、自然な継ぎ目で分割する。`],
-      }
-      return { task, impl, evidence, verdict }
+  // 粒度背圧（②）— ハード安全弁のみブロック。HARD_MAX_LINES超は「1パスで読み切れない容量」なので
+  // fable を呼ぶ前に差し戻す（設計判断ではなく容量の話。トークンも節約）。行数を数字合わせで割るのでなく
+  // 自然な継ぎ目で分割するよう促す。
+  if (lines !== null && lines > HARD_MAX_LINES) {
+    const verdict = {
+      ok: false,
+      needsRedesign: true,
+      confidence: '高',
+      summary: `検証対象が ${lines} 行で安全弁 ${HARD_MAX_LINES} 行を超過。1回のfableパスでは読み切れない容量のため、自然な継ぎ目でタスクを分割して再計画すること。`,
+      issues: [`totalNewLines=${lines} > HARD_MAX_LINES=${HARD_MAX_LINES}（容量オーバー）。凝集した単位を数字合わせで割らず、自然な継ぎ目で分割する。`],
     }
+    return { task, impl, evidence, verdict }
+  }
 
-    // 助言のしきい値（SOFT_REVIEW_LINES）超は差し戻さない。レビューは通常どおり回し、noteを添えるだけ。
-    // 合否はあくまでコードの中身で判断させる（サイズを理由に落とさない）。
-    const overSoft = lines !== null && lines > SOFT_REVIEW_LINES
-    // Criticプロンプト向け（指示文）: サイズを理由に落とさせない。
-    const sizeNoteForCritic = overSoft
-      ? `参考: レビュー単位が大きめ（${lines}行 > 目安 ${SOFT_REVIEW_LINES}行）。ただし合否はコードの中身で判断すること——サイズだけを理由に不合格やneedsRedesignにしない。自然な継ぎ目があるなら issues で「次スライスで分割を検討」と助言してよい（凝集した単位を数字合わせで割らない）。`
-      : ''
-    // Orchestrator向け（戻り値に載る短い事実文。指示文は混ぜない）。
-    const sizeNote = overSoft
-      ? `レビュー単位が大きめ（${lines}行 > 目安 ${SOFT_REVIEW_LINES}行）。自然な継ぎ目があれば次スライスで分割を検討。`
-      : ''
+  // 助言のしきい値（SOFT_REVIEW_LINES）超は差し戻さない。レビューは通常どおり回し、noteを添えるだけ。
+  // 合否はあくまでコードの中身で判断させる（サイズを理由に落とさない）。
+  const overSoft = lines !== null && lines > SOFT_REVIEW_LINES
+  // Criticプロンプト向け（指示文）: サイズを理由に落とさせない。
+  const sizeNoteForCritic = overSoft
+    ? `参考: レビュー単位が大きめ（${lines}行 > 目安 ${SOFT_REVIEW_LINES}行）。ただし合否はコードの中身で判断すること——サイズだけを理由に不合格やneedsRedesignにしない。自然な継ぎ目があるなら issues で「次スライスで分割を検討」と助言してよい（凝集した単位を数字合わせで割らない）。`
+    : ''
+  // Orchestrator向け（戻り値に載る短い事実文。指示文は混ぜない）。
+  const sizeNote = overSoft
+    ? `レビュー単位が大きめ（${lines}行 > 目安 ${SOFT_REVIEW_LINES}行）。自然な継ぎ目があれば次スライスで分割を検討。`
+    : ''
 
-    // 証拠のテスト結果を Critic 向けに整形（生出力は既に収集役が圧縮済み。ここでも合計上限で防御的に切る）。
-    let evidenceText = (evidence?.tests || [])
-      .map((t) => `- \`${t.command}\` → exit ${t.exitCode}${t.exitCode !== 0 && t.failureExcerpt ? `\n  失敗抜粋:\n${t.failureExcerpt}` : ''}`)
-      .join('\n')
-    if (evidenceText.length > MAX_EVIDENCE_CHARS) evidenceText = evidenceText.slice(0, MAX_EVIDENCE_CHARS) + '\n…(証拠が長いため切り捨て)'
-    const { violations, unowned, targets: readTargets, mixed } = classifyChanges(task, impl, evidence)
-    const scopeNote = [
-      violations.length
-        ? `⚠ スコープ違反の疑い（担当外なのに、このタスクの Worker が変更したと見られるファイル）: ${violations.join(', ')}`
-        : '',
-      mixed.length ? `参考: 次のファイルには起動前からの変更が含まれる。このタスクの変更と区別して見ること: ${mixed.join(', ')}` : '',
-      unowned.length ? `参考: 誰の変更か分からないファイル（どのタスクの担当でもなく、誰も申告していない。合否に入れない）: ${unowned.join(', ')}` : '',
+  // 証拠のテスト結果を Critic 向けに整形（生出力は既に収集役が圧縮済み。ここでも合計上限で防御的に切る）。
+  let evidenceText = (evidence?.tests || [])
+    .map((t) => `- \`${t.command}\` → exit ${t.exitCode}${t.exitCode !== 0 && t.failureExcerpt ? `\n  失敗抜粋:\n${t.failureExcerpt}` : ''}`)
+    .join('\n')
+  if (evidenceText.length > MAX_EVIDENCE_CHARS) evidenceText = evidenceText.slice(0, MAX_EVIDENCE_CHARS) + '\n…(証拠が長いため切り捨て)'
+  const { violations, unowned, targets: readTargets, mixed } = classifyChanges(task, impl, evidence)
+  const scopeNote = [
+    violations.length
+      ? `⚠ スコープ違反の疑い（担当外なのに、このタスクの Worker が変更したと見られるファイル）: ${violations.join(', ')}`
+      : '',
+    mixed.length ? `参考: 次のファイルには起動前からの変更が含まれる。このタスクの変更と区別して見ること: ${mixed.join(', ')}` : '',
+    unowned.length ? `参考: 誰の変更か分からないファイル（どのタスクの担当でもなく、誰も申告していない。合否に入れない）: ${unowned.join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  // 収集役が落ちた（evidence=null）ケースと、収集役は動いたがテストが無いケースを区別する。
+  // 前者を「テスト実行なし」と誤認すると、未検証のまま合格を出しかねない。
+  const evidenceBlock = !evidence
+    ? '⚠ 収集役の証拠が取得できなかった（収集役が失敗した可能性）。テスト/型検査の結果は不明。的を絞った確認を自分で最小限実行し、確証が持てなければ confidence を下げること。'
+    : evidenceText || '(テスト/型検査の実行なし＝該当コマンドが見つからなかった)'
+
+  // Critic の Read 対象は「収集役が git status で機械的に取った実変更リスト(actualChangedFiles)」と
+  // 「Worker 申告(changedFiles)」の**和集合**とする。前者は申告漏れを拾い、後者にしか無いファイルは
+  // 「Workerが作ったと言うのに git に見えない」＝虚偽申告か git 外成果物のどちらかで、いずれも Critic が
+  // 見るべき情報。C-002 の趣旨は「申告を無視する」でなく「申告を裏取りする」なので union が原則に忠実。
+  // 起動前からの変更と、並列の他タスクの変更は classifyChanges で除いてある。
+  const readSourceNote = '（git status 由来の実変更リストと Worker 申告の和集合。申告にのみあるファイルは git に見えない＝虚偽申告か git 外成果物の可能性があるので特に注意して確認すること）'
+
+  const criticPrompt = [
+      'あなたは Critic。実装が仕様を満たすか合否判定せよ。判定は厳しめをデフォルトとし、指摘には改善案を添える。',
+      rootHint(impl.worktreeRoot || ''),
+      '【最重要】Workerの自己申告（要約）を鵜呑みにするな。下記の検証対象ファイルを必ず Read し、コードを根拠に裏取りして判定すること。',
+      '【テストは再実行しない】テスト/型検査は収集役が実行済み（下記の証拠を使う）。フルスイートの再実行はするな。文脈上どうしても要る場合のみ、的を絞ったコマンドを `| tail -40` 等のフィルタ付きで最小限実行してよい。',
+      'テストの証拠は、このタスクに関係する範囲のもの。全件テストは依頼全体の最後に別途1回流すので、全件を流していないことを不合格の理由にしない。ただし関係するテストが明らかに漏れていれば issues で指摘する。',
+      UNATTENDED,
+      '【合否の範囲】合否は、このタスクの変更だけで決める。担当外のファイルや起動前からあった変更に元からある欠陥は、合否に入れず、issues に「担当外:」と付けて書く。不合格の理由にした指摘には「担当外:」を付けない。このタスクの変更が原因で担当外が壊れた場合と、担当外の既存ファイルを書き換えた場合は、不合格の理由にする。担当外に新しいファイルを作っただけなら「担当外:」として書く。',
+      '観点: 機能性 / 既存パターンとの一貫性 / 秘密情報ハードコード等の安全性 / テスト / 型安全性(any禁止) / 過剰設計でないか。',
+      '',
+      `タスク: ${task.scope}`,
+      `検証対象ファイル${readSourceNote}（必ず Read して中身を確認）: ${readTargets.join(', ') || '(なし＝実装失敗の可能性)'}`,
+      `Workerの自己申告（参考。鵜呑みにしない）: ${impl?.summary ?? '(取得不可)'}`,
+      scopeNote,
+      sizeNoteForCritic,
+      '',
+      '収集役が集めた証拠（テスト/型検査。exitCodeは生値）:',
+      evidenceBlock,
+      ...(prior
+        ? [
+            '',
+            '【再判定】前回の不合格を直した版。前回の指摘が直ったかだけでなく、**初回と同じ全面レビュー**をすること（直しで新しく壊れた所、前回見落とした所も見る）。Worker が指摘を誤りとして残した場合は、根拠をコードで確かめて判断する。前回の指摘:',
+            ...prior.issues.map((s, i) => `${i + 1}. ${s}`),
+          ]
+        : []),
+      '',
+      '仕様違反・未処理エッジケース・申告との食い違い・このタスクの変更が原因のテスト失敗(exit≠0)があれば ok=false（起動前から落ちているもの、並列の他タスクの書きかけが原因のものは「担当外:」として書く）。不合格のときは fixableInScope（担当ファイルの変更だけで直せるか。自分が書き換えた担当外の既存ファイルを元に戻すことは true に含める）を必ず入れる。設計を作り直すべきなら needsRedesign=true（前半の再計画へ）。issues に具体的根拠（行・実測挙動）を書く。',
+      '欠陥を見つけたら、同じ型の箇所を grep で探し、使った検索語と見つかった箇所も issues に書く（「少なくともこれら」と書き、網羅は断言しない）。1か所ずつ見つけて何度も往復するのを防ぐため。同じ型が担当外のファイルにある場合は「担当外:」と付け、合否に入れない。',
+      '却下理由が**このリポジトリ固有**（汎用バグでなく「このコードベースでは X が Y を壊す」型＝この設定/歴史的経緯/隠れ依存ゆえ）なら repoSpecific=true（GOTCHA-001学習ループ用）。どのリポジトリでも成り立つ汎用的失敗なら false。',
     ]
       .filter(Boolean)
       .join('\n')
-    // 収集役が落ちた（evidence=null）ケースと、収集役は動いたがテストが無いケースを区別する。
-    // 前者を「テスト実行なし」と誤認すると、未検証のまま合格を出しかねない。
-    const evidenceBlock = !evidence
-      ? '⚠ 収集役の証拠が取得できなかった（収集役が失敗した可能性）。テスト/型検査の結果は不明。的を絞った確認を自分で最小限実行し、確証が持てなければ confidence を下げること。'
-      : evidenceText || '(テスト/型検査の実行なし＝該当コマンドが見つからなかった)'
+  return runGate(criticPrompt, task, tag('Critic', task, round)).then((verdict) => ({ task, impl, evidence, verdict, sizeNote }))
+}
 
-    // Critic の Read 対象は「収集役が git status で機械的に取った実変更リスト(actualChangedFiles)」と
-    // 「Worker 申告(changedFiles)」の**和集合**とする。前者は申告漏れを拾い、後者にしか無いファイルは
-    // 「Workerが作ったと言うのに git に見えない」＝虚偽申告か git 外成果物のどちらかで、いずれも Critic が
-    // 見るべき情報。C-002 の趣旨は「申告を無視する」でなく「申告を裏取りする」なので union が原則に忠実。
-    // 起動前からの変更と、並列の他タスクの変更は classifyChanges で除いてある。
-    const readSourceNote = '（git status 由来の実変更リストと Worker 申告の和集合。申告にのみあるファイルは git に見えない＝虚偽申告か git 外成果物の可能性があるので特に注意して確認すること）'
+async function runOnce(task, prior, round) {
+  const impl = await runWorker(task, prior, round)
+  if (!impl) return null // Worker が結果を返さなかった
+  // 直しの回の申告は直した分だけになりがちなので、前回までの申告も引き継ぐ。
+  if (prior) impl.changedFiles = [...new Set([...(prior.impl.changedFiles || []), ...(impl.changedFiles || [])])]
+  const evidence = await runCollect(impl, task, round)
+  return runReview(impl, evidence, task, prior, round)
+}
 
-    const criticPrompt = [
-        'あなたは Critic。実装が仕様を満たすか合否判定せよ。判定は厳しめをデフォルトとし、指摘には改善案を添える。',
-        rootHint(impl.worktreeRoot || ''),
-        '【最重要】Workerの自己申告（要約）を鵜呑みにするな。下記の検証対象ファイルを必ず Read し、コードを根拠に裏取りして判定すること。',
-        '【テストは再実行しない】テスト/型検査は収集役が実行済み（下記の証拠を使う）。フルスイートの再実行はするな。文脈上どうしても要る場合のみ、的を絞ったコマンドを `| tail -40` 等のフィルタ付きで最小限実行してよい。',
-        'テストの証拠は、このタスクに関係する範囲のもの。全件テストは依頼全体の最後に別途1回流すので、全件を流していないことを不合格の理由にしない。ただし関係するテストが明らかに漏れていれば issues で指摘する。',
-        UNATTENDED,
-        '【合否の範囲】合否は、このタスクの変更だけで決める。担当外のファイルや起動前からあった変更に元からある欠陥は、合否に入れず、issues に「担当外:」と付けて書く。不合格の理由にした指摘には「担当外:」を付けない。このタスクの変更が原因で担当外が壊れた場合と、担当外の既存ファイルを書き換えた場合は、不合格の理由にする。担当外に新しいファイルを作っただけなら「担当外:」として書く。',
-        '観点: 機能性 / 既存パターンとの一貫性 / 秘密情報ハードコード等の安全性 / テスト / 型安全性(any禁止) / 過剰設計でないか。',
-        '',
-        `タスク: ${task.scope}`,
-        `検証対象ファイル${readSourceNote}（必ず Read して中身を確認）: ${readTargets.join(', ') || '(なし＝実装失敗の可能性)'}`,
-        `Workerの自己申告（参考。鵜呑みにしない）: ${impl?.summary ?? '(取得不可)'}`,
-        scopeNote,
-        sizeNoteForCritic,
-        '',
-        '収集役が集めた証拠（テスト/型検査。exitCodeは生値）:',
-        evidenceBlock,
-        '',
-        '仕様違反・未処理エッジケース・申告との食い違い・このタスクの変更が原因のテスト失敗(exit≠0)があれば ok=false（起動前から落ちているもの、並列の他タスクの書きかけが原因のものは「担当外:」として書く）。設計を作り直すべきなら needsRedesign=true（前半の再計画へ）。issues に具体的根拠（行・実測挙動）を書く。',
-        '却下理由が**このリポジトリ固有**（汎用バグでなく「このコードベースでは X が Y を壊す」型＝この設定/歴史的経緯/隠れ依存ゆえ）なら repoSpecific=true（GOTCHA-001学習ループ用）。どのリポジトリでも成り立つ汎用的失敗なら false。',
-      ]
-        .filter(Boolean)
-        .join('\n')
-    return runGate(criticPrompt, task).then((verdict) => ({ task, impl, evidence, verdict, sizeNote }))
-  },
-)
+// ---- 不合格の直しループ ----
+// 直しは最大2回（実測: 追えた9系列すべてが2回以内に合格、うち4系列は2回必要だった）。
+// ループを抜けて Orchestrator に戻すのは、合格 / 設計のやり直し / 判定に自信なし / 担当内で直せない / 指摘なし / 上限到達。
+// worktree 時は回さない: 隔離 worktree は起動ごとに新しく作られ、前回の変更が無いため。
+const MAX_FIX = 2
+const canFix = (r) =>
+  !worklist.worktree && r.verdict && !r.verdict.ok && !r.verdict.needsRedesign && r.verdict.confidence !== '低' && r.verdict.fixableInScope !== false && r.verdict.issues?.length > 0
+
+async function runTask(task) {
+  let current = await runOnce(task, null, 1)
+  const attempts = [] // 直しに回した各回の指摘。誤った指摘や、このリポジトリ固有の落とし穴に後から気づけるように残す
+  while (current && canFix(current) && attempts.length < MAX_FIX) {
+    const { issues, repoSpecific } = current.verdict
+    attempts.push({ issues, ...(repoSpecific ? { repoSpecific: true } : {}) })
+    log(`${task.id}: 不合格。指摘${issues.length}件を渡して直す（${attempts.length}/${MAX_FIX}）`)
+    let next = null
+    try {
+      next = await runOnce(task, { impl: current.impl, issues }, attempts.length + 1)
+    } catch (e) {
+      log(`${task.id}: 直しの途中で失敗（${e?.message ?? e}）`)
+    }
+    // 直しが結果を返さなければ、直前の不合格の結果を残して抜ける（タスクごと消さない）。
+    if (!next?.verdict) {
+      current = { ...current, fixAborted: true }
+      break
+    }
+    current = next
+  }
+  return current && { ...current, attempts }
+}
+
+// ---- パイプライン: タスクごとに独立して流す（タスク間で待ち合わせない）----
+const results = await pipeline(worklist.tasks, runTask)
 
 // ---- 集約（fan-in）----
 const valid = results.filter(Boolean) // 途中で落ちたitemは null になるため除外
@@ -561,13 +618,20 @@ log(`全件テスト: ${regression.status}`)
 // worktree:true 時、合格itemの成果コードは隔離worktree内にしか無い。Orchestratorが「どのツリーから
 // 変更を取り込む／掃除する」かを判断できるよう、item に worktreeRoot を含める（非worktree時は付けない）。
 const wt = (r) => (worklist.worktree ? { worktreeRoot: r.impl?.worktreeRoot } : {})
+// 直しの履歴と、担当外で見つかった課題（あるときだけ載せる）。
+const extra = (r) => ({
+  ...(r.attempts.length ? { attempts: r.attempts } : {}),
+  ...(r.fixAborted ? { fixAborted: true } : {}),
+  ...(!r.verdict?.ok && r.verdict?.fixableInScope === false ? { fixableInScope: false } : {}),
+  ...(r.impl?.outOfScope?.length ? { outOfScope: r.impl.outOfScope } : {}),
+})
 
 return {
   // confidence を全itemに露出する（SKILL.mdのエスケープ弁「confidence=低なら前半へ戻す」を実装可能にする）。
   // sizeNote は「合格したが大きめ＝次スライスで分割検討」の助言（あるときだけ載る。強制ではない）。
-  passed: passed.map((r) => ({ id: r.task.id, summary: r.impl?.summary, files: r.impl?.changedFiles, confidence: r.verdict?.confidence, ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
-  flagged: flagged.map((r) => ({ id: r.task.id, why: r.verdict?.summary, issues: r.verdict?.issues, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
-  failed: failed.map((r) => ({ id: r.task.id, issues: r.verdict?.issues, summary: r.verdict?.summary, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
+  passed: passed.map((r) => ({ id: r.task.id, summary: r.impl?.summary, files: r.impl?.changedFiles, confidence: r.verdict?.confidence, ...(r.verdict?.issues?.length ? { notes: r.verdict.issues } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...extra(r), ...wt(r) })),
+  flagged: flagged.map((r) => ({ id: r.task.id, why: r.verdict?.summary, issues: r.verdict?.issues, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...extra(r), ...wt(r) })),
+  failed: failed.map((r) => ({ id: r.task.id, issues: r.verdict?.issues, summary: r.verdict?.summary, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...extra(r), ...wt(r) })),
   // 結果を返さずに落ちたタスクのID。未実施として扱い、再実行する。
   dropped,
   // 全件テストの結果。passed / no-tests 以外なら、まだ完了ではない（SKILL.md「無人で進める」参照）。
