@@ -2,7 +2,7 @@
 
 役割は機能で定義される：**エンジニア（人間）／Orchestrator／Planner/Worker/Critic**。前半は動的なTeams、後半は決定論的なWorkflowで回す。
 
-> プラグイン提供のため、agent type は名前空間付き（`team-framework:planner` / `team-framework:worker` / `team-framework:critic`）で参照する。skill 起動名は `/team-framework:team`。
+> プラグイン提供のため、agent type は名前空間付き（`team-framework:planner` / `:worker` / `:critic`）で参照し、Agent ツールに `name` を付けて起動する。skill 起動名は `/team-framework:team`。
 
 ## 標準ワークフロー
 
@@ -18,20 +18,16 @@ Orchestratorが要求を分析
   └── 設計判断が必要 → Criticチームメイトに相談してからPhase 1へ
 ```
 
-### Phase 1: チーム起動とタスク分解（前半・動的）
+### Phase 1: 分解と設計相談（前半・動的）
 
-1. 軽い分解ならOrchestratorが自分で行う。重い／多フェーズならOrchestratorが `team-framework:planner` チームメイトをspawnし、タスク内容と背景を伝える
-2. Plannerがタスクをフェーズ・依存関係・担当・モデルに分解する
-3. Plannerが共有タスクリストにタスクを登録し、**worklist（構造化）**を用意する
-4. Plannerが `team-framework:worker` チームメイトにSendMessageで直接指示する
+1. 軽い分解ならOrchestratorが自分で行う。重い／多フェーズなら Planner を起動し、**worklist（構造化）**を返してもらう
+2. 設計の難所は、着手前に Critic と詰める
+3. 事実の確認が要れば、Worker を読み取り専用で並列に起動して調べる
 
-### Phase 2: 並列実行
+### Phase 2: 実装（後半・決定論）
 
-- 独立タスクは複数の `team-framework:worker` チームメイトを同時にspawnして並列実行
-- Plannerが各WorkerにSendMessageで直接タスクを割り当てる
-- Workerは設計判断が必要になれば `team-framework:critic` チームメイトにSendMessageで直接相談する
-- 依存関係のあるタスクは前フェーズ完了後に次のチームメイトをspawn
-- **後半を決定論で固める場合**: Orchestratorが worklist を args に渡し、`Workflow({ name: "team-framework:worker-critic" })` で起動して `Worker → 収集 → Criticゲート` のパイプラインで回す（起動の詳細は team skill 参照）
+- worklist を `Workflow({ name: "team-framework:worker-critic" })` に渡す。独立したタスクは並列に流れ、不合格は中で最大2回まで直される（詳細は team skill）
+- 依存関係のあるタスクは起動を分け、先の分が合格してから次を起動する
 
 ### Phase 3: 品質確認（検証ゲート）
 
@@ -48,8 +44,7 @@ Orchestratorが要求を分析
 ### Phase 4: 集約と報告
 
 1. Orchestratorが各チームメイト／パイプラインの結果を集約する
-2. dashboard.mdを更新する
-3. エンジニアに完了報告する
+2. エンジニアに完了報告する
 
 ```
 ## 完了報告
@@ -60,43 +55,6 @@ Orchestratorが要求を分析
 - 確認したいこと: {保留にした操作をまとめて。推奨案つき}
 - 注意事項: {エンジニアが知るべきこと}
 - 残課題: {あれば}
-```
-
-## 並列実行パターン
-
-### パターン1: 完全並列（Fan-out / Fan-in）
-
-独立した複数タスクを同時に実行し、全結果を統合する。
-
-```
-Orchestrator → Planner（計画・タスクリスト登録）
-            │
-            ├─ Worker A（ファイルX実装）← SendMessage
-            ├─ Worker B（ファイルY実装）← SendMessage
-            └─ Worker C（ファイルZ実装）← SendMessage
-                       │
-                   全員完了通知
-                       │
-                   Orchestratorが結果集約
-```
-
-### パターン2: パイプライン（逐次チェーン）
-
-前のタスクの結果が次のタスクの入力になる場合。後半の決定論パイプライン（`worker-critic.js`）はこの形をコードで固定したもの。
-
-```
-Worker（実装）→ SendMessage → Critic（レビュー）→ SendMessage → Worker（修正）
-```
-
-### パターン3: ハイブリッド
-
-フェーズ内は並列、フェーズ間は逐次。前半（動的Teams）→後半（決定論Workflow）もこの形。
-
-```
-[Phase 1: 並列調査]           [Phase 2: 設計]      [Phase 3: 並列実装＋検証ゲート]
- Worker A（調査X）  ─→                            → Worker A（実装X）→ Critic
- Worker B（調査Y）  ─→  Critic（設計判断）        → Worker B（実装Y）→ Critic
- Worker C（調査Z）  ─→                            → Worker C（実装Z）→ Critic
 ```
 
 ## コンテキスト管理

@@ -35,6 +35,5 @@ Agent Teams を有効化する。`~/.claude/settings.json`:
 
 - `settings.json` … そのプロジェクト固有の permission（使用中の許可で自動蓄積される）
 - `CLAUDE.md` … プロジェクト固有のコンテキストのみ（薄くてよい）
-- `.claude/status/` の dashboard は実行時に自動生成される
 
 > 設計の背景（変更頻度と共有範囲で3層に分ける考え方）は [handoff.md](handoff.md)。
