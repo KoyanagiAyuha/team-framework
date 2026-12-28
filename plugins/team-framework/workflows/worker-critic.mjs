@@ -32,6 +32,7 @@
 //         files: ["src/a.ts"],         // 触るファイル（※tasks間で重複させない＝競合回避）
 //         model: "sonnet" | "opus",    // 既定sonnet。複雑実装のみopus
 //         criticModel: "fable",        // 任意。検証モデルの明示上書き（省略時は fable）。※per-task階層化の予約フィールド
+//         testCommand: "uv run pytest tests/test_a.py", // 任意。このタスクに関係するテストのコマンド（省略時は収集役が変更ファイルから選ぶ）
 //         gate:  "normal",             // 任意。検証ゲートの強度。値は "normal"(既定=Critic1回) / "strict"(高stakes=多視点独立検証3レンズ・fail-closed集約) のみ。※実装は runGate()。
 //                                      //   ★ "none" は持たない: ゲートを飛ばせる=「検証は非オプション（後半に入った物は誰の判断でも検証を免れない）」という後半の核心的保証を壊すため。
 //                                      //   ★ 深度でコストを下げない。省く判断は"入口"（SKILL.md 入場基準＝何をWorkflowに入れるか）で行う。strict は検証を"足す"だけ(床=normalは不変)なので不変条件と両立する。乱発しない（既定は normal）。
@@ -51,6 +52,7 @@ export const meta = {
     { title: 'Worker', detail: 'Workerが各タスクをスコープ内で並列実装' },
     { title: 'Collect', detail: '収集役がテスト/tscを実行し証拠を機械的に圧縮（判断ゼロ）', model: 'sonnet' },
     { title: 'Critic', detail: 'Criticが各成果物を敵対的に検証（合格まで通さない関門）', model: 'fable→opus' },
+    { title: 'Regression', detail: '全タスク合格後に全件テストを1回だけ実行', model: 'sonnet' },
   ],
 }
 
@@ -232,6 +234,14 @@ const EVIDENCE = {
   required: ['taskId', 'actualChangedFiles', 'totalNewLines', 'tests'],
 }
 
+// 全件テスト（最後に1回だけ）の証拠。tests の形は EVIDENCE と同じ。
+const REGRESSION = {
+  type: 'object',
+  additionalProperties: false,
+  properties: { tests: EVIDENCE.properties.tests },
+  required: ['tests'],
+}
+
 const VERDICT = {
   type: 'object',
   additionalProperties: false,
@@ -252,6 +262,15 @@ const rootHint = (root) =>
     ? `作業ディレクトリ: ${root}（隔離worktree）。git は \`git -C ${root} ...\` で実行し、ファイルReadもこの配下の絶対パスで行うこと。`
     : '作業ディレクトリ: 現在のリポジトリ（隔離なし）。'
 
+// 無人実行の共通指示（AUTO-001）。確認待ちになる操作を1つ混ぜるだけで、人が戻るまで全体が止まる
+// （実測: `rm` を含むコマンドが3時間43分停止）。削除を別の手段で行わせない点も重要＝確認の回避ではなく、削除自体をしない。
+const UNATTENDED =
+  '【無人実行】人は見ていない前提で、質問や確認待ちをせず最後まで進める。ファイルは削除しない（`rm` も、`find -delete` 等の別手段も使わない）。一時ファイルはリポジトリ内に作らず、セッションの scratchpad（無ければ `mktemp -d`）に置いて残してよい。リポジトリ内のファイル削除がタスクに必要なら、実行せず対象と理由を報告する。操作が拒否されたら別の手段で回避せず、残りを進めて報告する。'
+
+// 長いテストの流し方。前景の上限（10分）で打ち切られて最初からやり直す無駄を防ぐ。
+const LONG_TEST =
+  'テストの流し方: プロジェクトに並列実行の設定があれば使う（依存の追加はしない）。10分を超えそうならバックグラウンドで1回だけ起動し、終わるまで待って結果を読む。実行中に同じテストを重ねて起動しない。exit code はパイプ（`| tail` 等）で失わないように取る。'
+
 // ---- パイプライン: itemごとに「Worker→収集→Critic」を独立して流す（ステージ間バリアなし）----
 const results = await pipeline(
   worklist.tasks,
@@ -267,6 +286,9 @@ const results = await pipeline(
         '制約: スコープ外のファイルは作らない・触らない。設計判断が割れる箇所は勝手に決めず outOfScope に記す。',
         '着手前（GOTCHA-001・任意）: リポジトリに `.claude/team-gotchas.md` があれば Read し、**担当ファイルの scope に一致する項目だけ**目を通す（このコードベース固有の落とし穴カタログ）。無ければ何もしない・カタログ全体を前提にしない。',
         '自己検証（完了前に必ず／`worker-self-verification` skill の要領）: (i) 依頼者の受け入れ例は逐語でテスト化したか、(ii) 「必ず/最小/N未満では起きない」等、実際に走査していない範囲を断言していないか（断言するなら確かめた範囲に閉じる）。green は Class A（仕様の例）で立っているか Class B（自作テスト）だけかを一度問うこと。',
+        UNATTENDED,
+        'テストは担当の変更に関係するものだけを流す。全件テストは全タスクの合格後にパイプラインが1回だけ流すので、ここでは流さない。',
+        LONG_TEST,
         worklist.worktree
           ? '完了後 `git rev-parse --show-toplevel` を実行し、その絶対パスを worktreeRoot に必ず入れること（後続の検証がこのツリーを読む）。'
           : 'worktreeRoot は空文字でよい。',
@@ -282,6 +304,7 @@ const results = await pipeline(
       [
         'あなたは収集役。合否判定は一切しない。指示されたコマンドを実行し、結果を機械的に圧縮して返すだけ。',
         rootHint(root),
+        UNATTENDED,
         `タスクID: ${task.id}`,
         `Workerが変更したと申告したファイル: ${(impl.changedFiles || []).join(', ') || '(なし)'}`,
         `スコープとして許可されたファイル: ${(task.files || []).join(', ') || '(指定なし)'}`,
@@ -290,7 +313,10 @@ const results = await pipeline(
         '1. `git status --porcelain` で実際に変更/追加されたファイルを列挙し actualChangedFiles に入れる。task.files に無いものは scopeViolations にも入れる。',
         '   ※ status がクリーンなのに Worker が変更を報告している場合は、Worker がコミットしてしまった可能性。`git log --oneline -5` を見て base からのコミットがあれば、その差分（`git diff <base>..HEAD --numstat` 等）で actualChangedFiles / totalNewLines を拾うこと。',
         '2. totalNewLines には「このタスクの担当ファイル（上記の"許可されたファイル"）」の追加/新規行だけを数える。**作業ツリー全体の未コミットdiffで測ってはいけない**——他タスク由来や既存の未コミットの塊を巻き込むと、分割しても数値が縮まず粒度ゲートが空転する。task.files のパスに限定して数える（例: `git diff --numstat -- <許可されたファイルのパス...>` の追加行合計＋未追跡の新規ファイルは `wc -l` で全行を数える）。※ index を汚さないため `git add -N` は使わない（未追跡ファイルは wc -l で足りる）。task.files が未指定のときだけ actualChangedFiles を対象にする。',
-        '3. プロジェクトの型検査とテストを実行する（package.jsonのscripts等から判断。例: tsc --noEmit、npm test、pytest 等。無ければ実行不要）。',
+        task.testCommand
+          ? `3. プロジェクトの型検査（あれば）と、このタスクのテスト \`${task.testCommand}\` を実行する。`
+          : '3. プロジェクトの型検査（あれば）と、**変更に関係するテストだけ**を実行する。関係するテスト＝変更されたテストファイル＋変更されたモジュールを参照しているテスト（grep で探す）。1つも見つからないときだけ全件を流す。テストが無ければ実行不要。',
+        `   ${LONG_TEST}`,
         '4. 各コマンドについて command と exitCode（生値。0=成功）を記録する。失敗（exit≠0）のときだけ failureExcerpt に「関連する失敗箇所」を抜粋する。',
         '',
         `圧縮ルール: 生出力を丸ごと入れるな。failureExcerpt は1コマンド ${MAX_FAILURE_EXCERPT} 文字以内、失敗の核心（エラー行・失敗アサーション）に絞る。成功したコマンドの出力は入れない（exitCode=0だけで十分）。`,
@@ -361,6 +387,8 @@ const results = await pipeline(
         rootHint(impl.worktreeRoot || ''),
         '【最重要】Workerの自己申告（要約）を鵜呑みにするな。下記の検証対象ファイルを必ず Read し、コードを根拠に裏取りして判定すること。',
         '【テストは再実行しない】テスト/型検査は収集役が実行済み（下記の証拠を使う）。フルスイートの再実行はするな。文脈上どうしても要る場合のみ、的を絞ったコマンドを `| tail -40` 等のフィルタ付きで最小限実行してよい。',
+        'テストの証拠は、このタスクに関係する範囲のもの。全件テストは全タスク合格後に別途1回流すので、全件を流していないことを不合格の理由にしない。ただし関係するテストが明らかに漏れていれば issues で指摘する。',
+        UNATTENDED,
         '観点: 機能性 / 既存パターンとの一貫性 / 秘密情報ハードコード等の安全性 / テスト / 型安全性(any禁止) / 過剰設計でないか。',
         '',
         `タスク: ${task.scope}`,
@@ -396,6 +424,34 @@ if (droppedAll) {
   log('⚠ 全タスクが落ちた。worktree隔離の生成失敗の可能性大（リポジトリにコミットが無い=unborn HEAD等）。最低1コミットを作ってから再実行を。')
 }
 
+// ---- 全件テスト（最後に1回だけ）----
+// タスクごとに全件を流すと、同じ長いテストが Worker・収集役ぶん重複する（実測: 22分×複数回）。タスク単位は関係する
+// テストだけにし、全体への影響はここで1回確かめる。流すのは全タスク合格時だけ（不合格があれば直して再実行するため）。
+// worktree 時は変更が別々のツリーにあり、取り込む前に流しても意味がないので Orchestrator に任せる。
+// status: passed / failed / no-tests / unknown(収集役が落ちた) / skipped(不合格あり) / pending-merge(worktree)
+async function runRegression() {
+  if (passed.length !== worklist.tasks.length) return { status: 'skipped' }
+  if (worklist.worktree) return { status: 'pending-merge' }
+  const r = await agent(
+    [
+      'あなたは収集役。合否判定は一切しない。指示されたコマンドを実行し、結果を機械的に圧縮して返すだけ。',
+      rootHint(''),
+      UNATTENDED,
+      worklist.fullTestCommand
+        ? `プロジェクトの全件テスト \`${worklist.fullTestCommand}\` を1回だけ実行する。`
+        : `プロジェクトの全件テストを1回だけ実行する（package.json や pyproject.toml 等から判断）。変更が一部のアプリに閉じているなら、そのアプリの全件でよい。変更ファイル: ${[...new Set(passed.flatMap((p) => [...(p.evidence?.actualChangedFiles || []), ...(p.impl?.changedFiles || [])]))].join(', ')}`,
+      LONG_TEST,
+      `各コマンドの command と exitCode（生値）を記録する。失敗したときだけ failureExcerpt に、失敗したテスト名の一覧と核心を ${MAX_FAILURE_EXCERPT} 文字以内で入れる。テストが無ければ tests は空配列。`,
+    ].join('\n'),
+    { label: 'Regression', phase: 'Regression', model: COLLECTOR_MODEL, effort: 'low', schema: REGRESSION },
+  )
+  if (!r) return { status: 'unknown' }
+  if (r.tests.length === 0) return { status: 'no-tests' }
+  return { status: r.tests.every((t) => t.exitCode === 0) ? 'passed' : 'failed', tests: r.tests }
+}
+const regression = await runRegression()
+log(`全件テスト: ${regression.status}`)
+
 // worktree:true 時、合格itemの成果コードは隔離worktree内にしか無い。Orchestratorが「どのツリーから
 // 変更を取り込む／掃除する」かを判断できるよう、item に worktreeRoot を含める（非worktree時は付けない）。
 const wt = (r) => (worklist.worktree ? { worktreeRoot: r.impl?.worktreeRoot } : {})
@@ -406,6 +462,8 @@ return {
   passed: passed.map((r) => ({ id: r.task.id, summary: r.impl?.summary, files: r.impl?.changedFiles, confidence: r.verdict?.confidence, ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
   flagged: flagged.map((r) => ({ id: r.task.id, why: r.verdict?.summary, issues: r.verdict?.issues, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
   failed: failed.map((r) => ({ id: r.task.id, issues: r.verdict?.issues, summary: r.verdict?.summary, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
+  // 全件テストの結果。passed / no-tests 以外なら、まだ完了ではない（SKILL.md「無人で進める」参照）。
+  regression,
   // worktree使用時の後片付け案内
   ...(worklist.worktree
     ? { note: '隔離worktreeは変更があると自動削除されない。各itemの worktreeRoot から変更を回収し、完了後 `git worktree remove <worktreeRoot>` で掃除すること。' }
