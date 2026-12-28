@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # team-framework SessionStart hook
 # ----------------------------------------------------------------------------
-# 目的: worktree隔離(worker-critic.mjs の worktree:true / isolation:"worktree")を
+# 目的: worktree隔離(worker-critic.js の worktree:true / isolation:"worktree")を
 #       「現在のローカルHEAD」基点で作らせる。
 #
 # 背景: Claude Code の worktree はデフォルトで origin/HEAD(=リモート既定ブランチ)から

@@ -16,7 +16,7 @@
 
 ```
 Engineer → Orchestrator ┬─【動的: Agent Teams】前半（理解・分解・設計相談）
-                        └─【決定論: Workflow】後半（実装・検証）= worker-critic.mjs
+                        └─【決定論: Workflow】後半（実装・検証）= worker-critic.js
 ```
 
 ## インストール
@@ -34,7 +34,7 @@ Engineer → Orchestrator ┬─【動的: Agent Teams】前半（理解・分�
 install すると名前空間付きで使える:
 - agent type: `team-framework:planner` / `:worker` / `:critic`
 - skill: `/team-framework:team`
-- SessionStartフックが `worker-critic.mjs` を `~/.claude/workflows/` へ自己同期
+- workflow: `team-framework:worker-critic`（後半パイプライン）
 
 > 前提: `~/.claude/settings.json` に `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`（env）が必要。詳細なセットアップ（3層仕分け）は [docs/setup.md](docs/setup.md)。
 
@@ -47,7 +47,7 @@ install すると名前空間付きで使える:
 
 後半パイプラインの起動（Workflowはユーザー明示依頼でのみ走る）:
 ```
-Workflow({ scriptPath: "~/.claude/workflows/worker-critic.mjs", args: <worklist> })
+Workflow({ name: "team-framework:worker-critic", args: <worklist> })
 ```
 
 worklist の形:
@@ -74,8 +74,8 @@ team-framework/
 │   ├── agents/                       planner / worker / critic
 │   ├── skills/                       team / tool-recover
 │   ├── instructions/                 workflow.md（通信・並列規約）/ rules.md（共通ルール・禁止行為）
-│   ├── workflows/                    worker-critic.mjs（後半パイプライン）
-│   └── hooks/                        hooks.json（SessionStart自己同期）
+│   ├── workflows/                    worker-critic.js（後半パイプライン）
+│   └── hooks/                        hooks.json（worktree の分岐元をローカルHEADにする設定）
 ├── docs/                             setup.md（consumer手順）/ handoff.md（設計・経緯）/ TEST*.md（検証記録）
 └── README.md
 ```

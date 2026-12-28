@@ -25,13 +25,13 @@ Orchestrator（＝あなた・main session）── 分解・統括・集約・�
   │   ├ Planner（fable※）  ── 重い分解のときだけ立てる。worklistを返す
   │   └ Critic（fable※）   ── 着手前の設計相談（L4–L6）を受ける
   │
-  └─【決定論：Workflow】後半（毎回やる工程）worker-critic.mjs
+  └─【決定論：Workflow】後半（毎回やる工程）worker-critic.js
       ├ Worker（sonnet基本）── 隔離実行・並列
       ├ 収集役（sonnet）    ── 判断ゼロ。テスト/tscを実行し exit code＋失敗抜粋に圧縮
       └ Critic（fable）     ── 検証ゲート。コードをReadし収集役の証拠で合否判定（通らないと完了しない）
 ```
 
-※（fable の状況・正典）Planner・Critic ともに **fable を優先**（発火が有界＝Plannerは重い分解時のみ、Criticは検証ゲート）。**fable はサブスクで恒久提供（2026-09 時点）**。ただし混雑・障害等で一時的に利用不可になり得るため、利用不可時は opus にフォールバックする: **後半の検証ゲート（worker-critic.mjs）は自動フォールバック実装済み**（fableが判定を返さなければその場でopusに切替え・以後latch）＝手動で戻す必要はない。前半 Teams の Planner/Critic は、fableでのspawnが失敗したら opus で spawn し直す（この判断だけ Orchestrator が行う）。
+※（fable の状況・正典）Planner・Critic ともに **fable を優先**（発火が有界＝Plannerは重い分解時のみ、Criticは検証ゲート）。**fable はサブスクで恒久提供（2026-09 時点）**。ただし混雑・障害等で一時的に利用不可になり得るため、利用不可時は opus にフォールバックする: **後半の検証ゲート（worker-critic.js）は自動フォールバック実装済み**（fableが判定を返さなければその場でopusに切替え・以後latch）＝手動で戻す必要はない。前半 Teams の Planner/Critic は、fableでのspawnが失敗したら opus で spawn し直す（この判断だけ Orchestrator が行う）。
 
 チームメイト同士はSendMessageで直接通信できる。Orchestratorはチームの起動・橋渡し・最終集約に専念する。
 
@@ -74,7 +74,7 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 1. **Orchestratorはリードに徹する**: spawnと初期タスク設定、橋渡し、最終集約だけ。実装しない（O-001）
 2. **直接通信を活用**: Planner→Worker、Worker→CriticはSendMessageで直接やり取りする
 3. **コスト意識**: Workerはsonnetが基本（複雑実装のみopus）。**Planner・Criticはfable**（後半の収集役はsonnet固定）
-   - **【fable優先・opus自動フォールバック】** Planner（重い分解＝発火が有界）とCritic（最も判断が重い検証ゲート）に Claude Fable（エイリアス `fable`＝常に最新版）を優先割当している。fable の提供状況と一時的な利用不可時の opus フォールバックは**上記「体制図」直下の注（正典）**を参照。要点だけ再掲: 後半ゲート（`workflows/worker-critic.mjs`）は自動フォールバック実装済み＝手動で戻す不要・戻し忘れ事故なし。前半 Teams の Planner/Critic（teammate）は frontmatter `model: fable` なので、fable spawn が失敗したら opus を明示指定して spawn し直す（この判断だけ Orchestrator）。ドキュメントの「fable」表記は「fable優先・不可時opus」の意で読む。
+   - **【fable優先・opus自動フォールバック】** Planner（重い分解＝発火が有界）とCritic（最も判断が重い検証ゲート）に Claude Fable（エイリアス `fable`＝常に最新版）を優先割当している。fable の提供状況と一時的な利用不可時の opus フォールバックは**上記「体制図」直下の注（正典）**を参照。要点だけ再掲: 後半ゲート（`workflows/worker-critic.js`）は自動フォールバック実装済み＝手動で戻す不要・戻し忘れ事故なし。前半 Teams の Planner/Critic（teammate）は frontmatter `model: fable` なので、fable spawn が失敗したら opus を明示指定して spawn し直す（この判断だけ Orchestrator）。ドキュメントの「fable」表記は「fable優先・不可時opus」の意で読む。
    - Plannerのガードレール必須（`agents/planner.md`参照）: タスク数最小限／opus Worker割当は3類型厳守／effortは既定のまま上げない／レビュー単位は小さめに（目安400行前後・ただし凝集した単位を数字合わせで割らない）
    - 補足: `fable` / `opus` / `sonnet` はエイリアスで常に各系統の最新版に解決される（版数はドキュメントに書かない＝陳腐化するため）。新版への自動追従はアップグレード扱いで認定不要（CERT-001）。モデル表記は変更不要
 4. **並列最大化**: 独立タスクはWorkerチームメイトを複数同時にspawnして並列実行
@@ -108,7 +108,7 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 ## ハイブリッドの進め方（前半＝動的／後半＝決定論）
 
 - **前半（Teams）**: 要求を分析。重ければPlannerをspawnして分解、設計の難所は**着手前に**Criticに相談（コードが無い段階＝fableを最も安く使える）。出力は**確定した worklist（構造化）**
-- **後半（Workflow）**: worklist を args に渡して worker-critic.mjs を起動。`Worker → 収集役 → Critic ゲート` を並列パイプラインで回す（収集役がテスト/tscを圧縮し、Criticはコードを読んで証拠で判定）
+- **後半（Workflow）**: worklist を args に渡して worker-critic.js を起動。`Worker → 収集役 → Critic ゲート` を並列パイプラインで回す（収集役がテスト/tscを圧縮し、Criticはコードを読んで証拠で判定）
 - **エスケープ弁**: 検証ゲートが `needsRedesign=true`（設計やり直し）、または `confidence=低`（判定に自信なし）を返したら、その item を前半（Teams）に戻して再計画する。粒度の安全弁（約1800行＝1パスで読み切れない容量）超による差し戻しも同じ経路——自然な継ぎ目で割り直して worklistを更新し後半を再実行する（目安400行超は差し戻さず助言のみ）
 - **学習ループ（GOTCHA-001・実験）**: 後半の返り値で `failed`/`flagged` item に `repoSpecific:true` が付いていたら、その却下は**このリポジトリ固有の落とし穴**。skill [[project-gotchas]] に従い `.claude/team-gotchas.md` に「症状→根本→一手」で1項目追記する（汎用的失敗は追記しない）。次回以降、担当ファイルの scope に一致する Worker がそれを参照する。効果は未測定＝実験運用。
 
@@ -116,7 +116,7 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 
 ### 入場基準（何を後半Workflowに入れるか）＝適応は"入口"で行う
 
-コストや手間の適応は**入口（何をゲートに通すか）で行い、パイプラインの中では行わない**。後半Workflowに一度入った成果物は、Worker→収集役→**Criticゲートを必ず通る（検証は非オプション＝誰の判断でも飛ばせない）**。この不変条件がWorkflowを使う核心的な理由なので、per-taskで「このタスクはCriticを省く」といった動的スキップは**入れない**（`gate:none` は存在しない。詳細は `workflows/worker-critic.mjs` の worklist契約コメント）。
+コストや手間の適応は**入口（何をゲートに通すか）で行い、パイプラインの中では行わない**。後半Workflowに一度入った成果物は、Worker→収集役→**Criticゲートを必ず通る（検証は非オプション＝誰の判断でも飛ばせない）**。この不変条件がWorkflowを使う核心的な理由なので、per-taskで「このタスクはCriticを省く」といった動的スキップは**入れない**（`gate:none` は存在しない。詳細は `workflows/worker-critic.js` の worklist契約コメント）。
 
 - **後半Workflowに入れる（＝ゲート必須）**: プロダクトのソースを触る／テスト・コンパイルで機械検証できる／非自明（ロジック・エッジ・仕様解釈が絡む）／並列化したい。
 - **単独で片付ける（＝ゲート無し）**: 走らせる検証が無く（例: ドキュメント/設定の誤字）、かつ自明・低リスクなもの。確認は取らずに対応し、完了報告に書く。
@@ -161,10 +161,10 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 
 ## 後半パイプラインの起動（決定論 Workflow）
 
-worker-critic.mjs はこのプラグインに同梱されており、**SessionStartフックが `~/.claude/workflows/` へ自己同期**する。Workflowツールの name 解決はこのパスを見ない（実機確認済み）ため、起動は **scriptPath（同期先の絶対パス）方式**で行う:
+worker-critic.js はこのプラグインに同梱されている。**名前で起動する**:
 
 ```
-Workflow({ scriptPath: "~/.claude/workflows/worker-critic.mjs", args: <worklist> })
+Workflow({ name: "team-framework:worker-critic", args: <worklist> })
 ```
 
 worklist の契約（前半が満たす）:

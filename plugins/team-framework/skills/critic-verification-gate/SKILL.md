@@ -108,7 +108,7 @@ disable-model-invocation: true
 
 > これは fable が実際に下した判定の move-by-move 再構成。真似るのは**ムーブの順序と問い**であって文体ではない。同じ型の入力（指標ベースの自動判定ルール＋閾値調整の相談）を見たときの照合先として使う。
 
-**入力**：worker-critic.mjs に `MAX_NEW_LINES=600` のハードゲートがあり、超過時はコードを0行も読まずに `confidence:'高' / needsRedesign:true` の自動 verdict を返していた。相談は実質「600 は適切か、調整すべきか」。
+**入力**：worker-critic.js に `MAX_NEW_LINES=600` のハードゲートがあり、超過時はコードを0行も読まずに `confidence:'高' / needsRedesign:true` の自動 verdict を返していた。相談は実質「600 は適切か、調整すべきか」。
 
 **正しい判定はこう動いた：**
 1. **主張と観測を分離** — コメントの「行数超過＝分解が悪い」は観測でなく主張（Class B）。事実として引きずらないようラベル。
