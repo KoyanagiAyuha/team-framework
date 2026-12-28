@@ -31,7 +31,7 @@ Orchestratorが要求を分析
 - Plannerが各WorkerにSendMessageで直接タスクを割り当てる
 - Workerは設計判断が必要になれば `team-framework:critic` チームメイトにSendMessageで直接相談する
 - 依存関係のあるタスクは前フェーズ完了後に次のチームメイトをspawn
-- **後半を決定論で固める場合**: Orchestratorが worklist を args に渡し、`Workflow({ scriptPath })` で worker-critic.mjs を起動して `Worker → 収集 → Criticゲート` のパイプラインで回す（起動の詳細は team skill 参照）
+- **後半を決定論で固める場合**: Orchestratorが worklist を args に渡し、`Workflow({ name: "team-framework:worker-critic" })` で起動して `Worker → 収集 → Criticゲート` のパイプラインで回す（起動の詳細は team skill 参照）
 
 ### Phase 3: 品質確認（検証ゲート）
 
@@ -43,7 +43,7 @@ Orchestratorが要求を分析
 
 > **実装後のフルレビューは検証ゲートに一本化する。** Teamsチームメイトとしての Critic は「着手前の設計相談（L4–L6）」が職掌で、実装後の成果物フルレビューを個別に引き受けない（fableトークンの二重消費を防ぐ）。
 >
-> ゲートの中身（`worker-critic.mjs`）は3段: **① Worker が実装 → ② 収集役（sonnet・判断ゼロ）が関係するテスト/tsc を実行し exit code＋失敗抜粋に圧縮 → ③ Critic（fable）がコードを Read し、②の証拠を使って合否判定**。テストの再実行はしない（②の証拠を使う）。粒度の背圧は2段——目安（約400行）超は**助言のみで差し戻さない**（サイズを理由に落とさない）／**安全弁（約1800行＝1パスで読み切れない容量）超のときだけ** Critic を呼ぶ前に `needsRedesign` で差し戻す。分割は行数合わせでなく自然な継ぎ目で。Criticは自己申告（要約）だけで合格させない。設計から作り直すべきなら `needsRedesign` を立て、Orchestratorが前半に戻して再計画する。
+> ゲートの中身（`worker-critic.js`）は3段: **① Worker が実装 → ② 収集役（sonnet・判断ゼロ）が関係するテスト/tsc を実行し exit code＋失敗抜粋に圧縮 → ③ Critic（fable）がコードを Read し、②の証拠を使って合否判定**。テストの再実行はしない（②の証拠を使う）。粒度の背圧は2段——目安（約400行）超は**助言のみで差し戻さない**（サイズを理由に落とさない）／**安全弁（約1800行＝1パスで読み切れない容量）超のときだけ** Critic を呼ぶ前に `needsRedesign` で差し戻す。分割は行数合わせでなく自然な継ぎ目で。Criticは自己申告（要約）だけで合格させない。設計から作り直すべきなら `needsRedesign` を立て、Orchestratorが前半に戻して再計画する。
 
 ### Phase 4: 集約と報告
 
@@ -82,7 +82,7 @@ Orchestrator → Planner（計画・タスクリスト登録）
 
 ### パターン2: パイプライン（逐次チェーン）
 
-前のタスクの結果が次のタスクの入力になる場合。後半の決定論パイプライン（`worker-critic.mjs`）はこの形をコードで固定したもの。
+前のタスクの結果が次のタスクの入力になる場合。後半の決定論パイプライン（`worker-critic.js`）はこの形をコードで固定したもの。
 
 ```
 Worker（実装）→ SendMessage → Critic（レビュー）→ SendMessage → Worker（修正）

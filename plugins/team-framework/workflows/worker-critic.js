@@ -17,10 +17,8 @@
 //   diff ≒ 全文＝節約余地がないため、diff方式は採らずコードは素直に Read させる）。
 //
 // 実行方法（あなたが明示的に依頼したときだけ起動）:
-//   このスクリプトはプラグイン同梱だが、Workflowツールの name 解決は ~/.claude/workflows/ を
-//   見ない（実機確認済み）。SessionStartフックがプラグインから ~/.claude/workflows/ へ
-//   自己同期するので、起動は scriptPath（同期先の絶対パス）で行う:
-//     Workflow({ scriptPath: "~/.claude/workflows/worker-critic.mjs", args: <worklist> })
+//   プラグイン同梱の workflow として名前で起動する（拡張子は .js 必須。.mjs は認識されない＝2.1.308 で確認）:
+//     Workflow({ name: "team-framework:worker-critic", args: <worklist> })
 //
 // worklist の形（前半が満たすべき契約）:
 //   {

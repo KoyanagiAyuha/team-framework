@@ -101,11 +101,11 @@ Workerのデフォルトはsonnet。以下のいずれかに該当する**複雑
 - 並列度: {最大同時起動数}
 ```
 
-### worklist（後半パイプライン worker-critic.mjs の入力）
+### worklist（後半パイプライン worker-critic.js の入力）
 
 テストのコマンドが分かっていれば、タスクの `testCommand`（関係するテストだけ）と worklist 直下の `fullTestCommand`（全件）を付ける。全件が流れるのは `final: true` の実行だけなので、`final` は依頼全体の最後の worklist にだけ付ける。
 
-後半は `Workflow({ scriptPath })` 方式で起動する（起動の詳細は team skill 参照）。`files` をtasks間で重複させないこと。git管理下のプロジェクトでは `worktree: true` を付けるとWorkerをworktree隔離で走らせ、スコープ外汚染と並列競合を防げる。**ただし worktree:true は2つの前提あり**：①セッション開始時点でgit repoであること（非gitで起動したセッションは途中の `git init` を拾わない）、②最低1コミット（unborn HEADだと失敗。未コミットなら `git commit --allow-empty -m "init"`）。後片付け（`git worktree remove`）も含め詳細は team skill 参照。
+後半は `Workflow({ name: "team-framework:worker-critic" })` で起動する（起動の詳細は team skill 参照）。`files` をtasks間で重複させないこと。git管理下のプロジェクトでは `worktree: true` を付けるとWorkerをworktree隔離で走らせ、スコープ外汚染と並列競合を防げる。**ただし worktree:true は2つの前提あり**：①セッション開始時点でgit repoであること（非gitで起動したセッションは途中の `git init` を拾わない）、②最低1コミット（unborn HEADだと失敗。未コミットなら `git commit --allow-empty -m "init"`）。後片付け（`git worktree remove`）も含め詳細は team skill 参照。
 
 ```json
 {
