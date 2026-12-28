@@ -23,6 +23,7 @@
 // worklist の形（前半が満たすべき契約）:
 //   {
 //     final: false,                // 依頼全体の最後の実行だけ true。全タスク合格後に全件テストを1回流す（省略時は流さず regression.status='deferred'）
+//     preDirty: ["src/x.ts"],      // 起動直前に変更済みだったファイル（`git -c core.quotepath=false status --porcelain -uall` の行のままでよい）。タスクの変更と区別する
 //     worktree: false,             // true かつ git管理下なら Worker を worktree 隔離で実行（スコープ外汚染・並列競合を防ぐ）
 //     tasks: [                     // 空配列＋final:true なら、全件テストだけを流す（worktree の取り込み後など）
 //       {
@@ -170,6 +171,19 @@ if (worklist.tasks.length === 0 && !worklist.final) {
   return { passed: [], flagged: [], failed: [], dropped: [], error: 'empty-worklist' }
 }
 
+// files はファイルかディレクトリのパス。末尾の /** と /* 以外のグロブは、持ち主の判定ができないので起動前に止める。
+const globbed = worklist.tasks.flatMap((t) => t.files || []).filter((f) => /\*/.test(String(f).replace(/(^|\/)\*\*?(\/\*)?$/, '')))
+if (globbed.length) {
+  log(`files にグロブは使えません: ${globbed.join(', ')}`)
+  return { passed: [], flagged: [], failed: [], dropped: [], error: 'glob-in-files', hint: 'files には、リポジトリのルートからの相対パスで、ファイルかディレクトリを書く。' }
+}
+
+const absolute = worklist.tasks.flatMap((t) => t.files || []).filter((f) => String(f).startsWith('/'))
+if (absolute.length) {
+  log(`files に絶対パスは使えません: ${absolute.join(', ')}`)
+  return { passed: [], flagged: [], failed: [], dropped: [], error: 'absolute-path-in-files', hint: 'files には、リポジトリのルートからの相対パスで、ファイルかディレクトリを書く。' }
+}
+
 // 依存は未対応。黙って同時に走らせると順序が壊れるので、エージェントを1体も起動する前に止める。
 const withDeps = worklist.tasks.filter((t) => t.deps?.length).map((t) => t.id)
 if (withDeps.length) {
@@ -232,7 +246,6 @@ const EVIDENCE = {
   properties: {
     taskId: { type: 'string' },
     actualChangedFiles: { type: 'array', items: { type: 'string' }, description: 'git status 由来の実際に変更/追加されたファイル' },
-    scopeViolations: { type: 'array', items: { type: 'string' }, description: 'task.files に無いのに変更されたファイル（スコープ違反の疑い）' },
     totalNewLines: { type: 'integer', description: 'このタスクの担当ファイル(task.files)に限定した追加/新規行の合計（新規ファイルは全行）。作業ツリー全体ではなくタスクのレビュー単位を測る。粒度背圧に使う' },
     tests: {
       type: 'array',
@@ -289,6 +302,71 @@ const UNATTENDED =
 const LONG_TEST =
   'テストの流し方: プロジェクトに並列実行の設定があれば使う（依存の追加はしない）。10分を超えそうならバックグラウンドで1回だけ起動し、終わるまで待って結果を読む。実行中に同じテストを重ねて起動しない。exit code はパイプ（`| tail` 等）で失わないように取る。'
 
+// ---- 変更ファイルの仕分け（JSで決定的に行う）----
+// git status は作業ツリー全体を返すので、起動前からの変更や並列の他タスクの変更が混ざる（実測: 1タスクの起動でも
+// 17〜19件が「スコープ違反」と誤警告された）。収集役には一覧だけを出させ、仕分けはここで行う。
+const cleanPath = (s) =>
+  String(s)
+    .replace(/^[ MADRCUT?!]{1,2} +/, '') // porcelain の状態（先頭の空白が落ちた形も許す）
+    .replace(/^.* -> /, '') // 改名は新しい側
+    .replace(/^"|"$/g, '')
+    .replace(/(^|\/)\*\*?(\/\*)?$/, '') // 末尾の /** や /* はディレクトリ指定とみなす
+    .replace(/^\.\//, '')
+    .replace(/(.)\/+$/, '$1') || '.'
+const under = (entry, path) => entry === '.' || path === entry || path.startsWith(`${entry}/`)
+// 表記ゆれの吸収: `repo名/src/a.ts` や絶対パスと、git が返すルート相対の `src/a.ts` を同じとみなす。
+// 同名ファイルの取り違えを避けるため、ちょうど一致する持ち主が居ないときの最後の手段としてだけ使い、2階層以上の一致を求める。
+const looselyUnder = (entry, path) => {
+  if (entry.includes('/') && path.endsWith(`/${entry}`)) return true
+  const seg = entry.split('/')
+  return seg.some((_, i) => i > 0 && i < seg.length - 1 && under(seg.slice(i).join('/'), path))
+}
+if (!worklist.preDirty) log('preDirty の指定なし。起動前からの変更があると、持ち主不明の変更として表示される。')
+// 空の要素は捨てる（git の出力を改行で分けると末尾に入りやすく、「全体」を指す `.` と取り違えるため）。
+const cleanList = (xs) => [...new Set((xs || []).filter((x) => String(x).trim()).map(cleanPath))]
+const preDirty = cleanList(worklist.preDirty)
+const filesOf = (t) => cleanList(t.files)
+// files が無いタスクが1つでもあれば、持ち主の居ない変更が誰のものか決められない。
+const allHaveFiles = worklist.tasks.every((t) => filesOf(t).length)
+
+// 変更ファイルの持ち主。ちょうど一致するタスク → 起動前からの変更 → 表記ゆれで一致するタスク、の順に見る。
+function ownersOf(path) {
+  const exact = worklist.tasks.filter((t) => filesOf(t).some((f) => under(f, path)))
+  if (exact.length) return exact
+  if (preDirty.some((d) => under(d, path))) return 'preDirty'
+  return worklist.tasks.filter((t) => filesOf(t).some((f) => looselyUnder(f, path)))
+}
+
+function classifyChanges(task, impl, evidence) {
+  const actual = cleanList(evidence?.actualChangedFiles)
+  const claimed = cleanList(impl?.changedFiles)
+  const own = []
+  const orphans = []
+  for (const p of actual) {
+    const owners = ownersOf(p)
+    if (owners === 'preDirty') continue
+    if (owners.includes(task)) own.push(p)
+    else if (!owners.length) orphans.push(p)
+  }
+  const same = (a, b) => a === b || looselyUnder(a, b) || looselyUnder(b, a)
+  // 並列時の違反は、このタスクの Worker が変更を申告したものだけ（誰も申告していない変更を全タスクに付けない）。
+  // タスクが1つで起動前の状態も分かっているなら、残りはこの Worker の変更なので、申告が無くても違反にする。
+  const alone = worklist.tasks.length === 1 && !!worklist.preDirty
+  // `repo名/README.md` と `README.md` のように、担当ファイルの表記ゆれかもしれないものは違反と決めつけない。
+  const maybeMine = (p) => filesOf(task).some((f) => f.endsWith(`/${p}`))
+  const violations = allHaveFiles ? orphans.filter((p) => !maybeMine(p) && (alone || claimed.some((c) => same(c, p)))) : []
+  const unowned = allHaveFiles ? orphans.filter((p) => !violations.includes(p)) : []
+  if (!filesOf(task).length) own.push(...orphans)
+  // 申告にしか無いファイル（git に見えない）も Critic に見せる＝虚偽申告か git 外成果物のどちらか。
+  const seen = [...own, ...violations]
+  return {
+    violations,
+    unowned,
+    targets: [...seen, ...claimed.filter((c) => !seen.some((p) => same(c, p)))],
+    mixed: filesOf(task).filter((f) => preDirty.some((d) => under(f, d) || under(d, f))),
+  }
+}
+
 // ---- パイプライン: itemごとに「Worker→収集→Critic」を独立して流す（ステージ間バリアなし）----
 const results = await pipeline(
   worklist.tasks,
@@ -328,12 +406,12 @@ const results = await pipeline(
         `スコープとして許可されたファイル: ${(task.files || []).join(', ') || '(指定なし)'}`,
         '',
         'やること（判断せず機械的に）:',
-        '1. `git status --porcelain` で実際に変更/追加されたファイルを列挙し actualChangedFiles に入れる。task.files に無いものは scopeViolations にも入れる。',
+        '1. `git -c core.quotepath=false status --porcelain -uall` で実際に変更/追加されたファイルを列挙し actualChangedFiles に入れる（どのタスクの変更かは判断しない。全部入れる）。',
         '   ※ status がクリーンなのに Worker が変更を報告している場合は、Worker がコミットしてしまった可能性。`git log --oneline -5` を見て base からのコミットがあれば、その差分（`git diff <base>..HEAD --numstat` 等）で actualChangedFiles / totalNewLines を拾うこと。',
         '2. totalNewLines には「このタスクの担当ファイル（上記の"許可されたファイル"）」の追加/新規行だけを数える。**作業ツリー全体の未コミットdiffで測ってはいけない**——他タスク由来や既存の未コミットの塊を巻き込むと、分割しても数値が縮まず粒度ゲートが空転する。task.files のパスに限定して数える（例: `git diff --numstat -- <許可されたファイルのパス...>` の追加行合計＋未追跡の新規ファイルは `wc -l` で全行を数える）。※ index を汚さないため `git add -N` は使わない（未追跡ファイルは wc -l で足りる）。task.files が未指定のときだけ actualChangedFiles を対象にする。',
         task.testCommand
           ? `3. プロジェクトの型検査（あれば）と、このタスクのテスト \`${task.testCommand}\` を実行する。`
-          : '3. プロジェクトの型検査（あれば）と、**変更に関係するテストだけ**を実行する。関係するテスト＝変更されたテストファイル＋変更されたモジュールを参照しているテスト（grep で探す）。1つも見つからないときだけ全件を流す。テストが無ければ実行不要。',
+          : '3. プロジェクトの型検査（あれば）と、**変更に関係するテストだけ**を実行する。関係するテスト＝変更されたテストファイル＋変更されたモジュールを参照しているテスト＋変更された関数の呼び出し元のテスト（grep で探す）。1つも見つからないときだけ全件を流す。テストが無ければ実行不要。',
         `   ${LONG_TEST}`,
         '4. 各コマンドについて command と exitCode（生値。0=成功）を記録する。失敗（exit≠0）のときだけ failureExcerpt に「関連する失敗箇所」を抜粋する。',
         '',
@@ -382,9 +460,16 @@ const results = await pipeline(
       .map((t) => `- \`${t.command}\` → exit ${t.exitCode}${t.exitCode !== 0 && t.failureExcerpt ? `\n  失敗抜粋:\n${t.failureExcerpt}` : ''}`)
       .join('\n')
     if (evidenceText.length > MAX_EVIDENCE_CHARS) evidenceText = evidenceText.slice(0, MAX_EVIDENCE_CHARS) + '\n…(証拠が長いため切り捨て)'
-    const scopeNote = evidence?.scopeViolations?.length
-      ? `⚠ スコープ違反の疑い（許可外ファイルの変更）: ${evidence.scopeViolations.join(', ')}`
-      : ''
+    const { violations, unowned, targets: readTargets, mixed } = classifyChanges(task, impl, evidence)
+    const scopeNote = [
+      violations.length
+        ? `⚠ スコープ違反の疑い（担当外なのに、このタスクの Worker が変更したと見られるファイル）: ${violations.join(', ')}`
+        : '',
+      mixed.length ? `参考: 次のファイルには起動前からの変更が含まれる。このタスクの変更と区別して見ること: ${mixed.join(', ')}` : '',
+      unowned.length ? `参考: 誰の変更か分からないファイル（どのタスクの担当でもなく、誰も申告していない。合否に入れない）: ${unowned.join(', ')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
     // 収集役が落ちた（evidence=null）ケースと、収集役は動いたがテストが無いケースを区別する。
     // 前者を「テスト実行なし」と誤認すると、未検証のまま合格を出しかねない。
     const evidenceBlock = !evidence
@@ -395,9 +480,7 @@ const results = await pipeline(
     // 「Worker 申告(changedFiles)」の**和集合**とする。前者は申告漏れを拾い、後者にしか無いファイルは
     // 「Workerが作ったと言うのに git に見えない」＝虚偽申告か git 外成果物のどちらかで、いずれも Critic が
     // 見るべき情報。C-002 の趣旨は「申告を無視する」でなく「申告を裏取りする」なので union が原則に忠実。
-    const actual = evidence?.actualChangedFiles || []
-    const claimed = impl?.changedFiles || []
-    const readTargets = [...new Set([...actual, ...claimed])]
+    // 起動前からの変更と、並列の他タスクの変更は classifyChanges で除いてある。
     const readSourceNote = '（git status 由来の実変更リストと Worker 申告の和集合。申告にのみあるファイルは git に見えない＝虚偽申告か git 外成果物の可能性があるので特に注意して確認すること）'
 
     const criticPrompt = [
@@ -407,6 +490,7 @@ const results = await pipeline(
         '【テストは再実行しない】テスト/型検査は収集役が実行済み（下記の証拠を使う）。フルスイートの再実行はするな。文脈上どうしても要る場合のみ、的を絞ったコマンドを `| tail -40` 等のフィルタ付きで最小限実行してよい。',
         'テストの証拠は、このタスクに関係する範囲のもの。全件テストは依頼全体の最後に別途1回流すので、全件を流していないことを不合格の理由にしない。ただし関係するテストが明らかに漏れていれば issues で指摘する。',
         UNATTENDED,
+        '【合否の範囲】合否は、このタスクの変更だけで決める。担当外のファイルや起動前からあった変更に元からある欠陥は、合否に入れず、issues に「担当外:」と付けて書く。不合格の理由にした指摘には「担当外:」を付けない。このタスクの変更が原因で担当外が壊れた場合と、担当外の既存ファイルを書き換えた場合は、不合格の理由にする。担当外に新しいファイルを作っただけなら「担当外:」として書く。',
         '観点: 機能性 / 既存パターンとの一貫性 / 秘密情報ハードコード等の安全性 / テスト / 型安全性(any禁止) / 過剰設計でないか。',
         '',
         `タスク: ${task.scope}`,
@@ -418,7 +502,7 @@ const results = await pipeline(
         '収集役が集めた証拠（テスト/型検査。exitCodeは生値）:',
         evidenceBlock,
         '',
-        '仕様違反・未処理エッジケース・申告との食い違い・テスト失敗(exit≠0)があれば ok=false。設計を作り直すべきなら needsRedesign=true（前半の再計画へ）。issues に具体的根拠（行・実測挙動）を書く。',
+        '仕様違反・未処理エッジケース・申告との食い違い・このタスクの変更が原因のテスト失敗(exit≠0)があれば ok=false（起動前から落ちているもの、並列の他タスクの書きかけが原因のものは「担当外:」として書く）。設計を作り直すべきなら needsRedesign=true（前半の再計画へ）。issues に具体的根拠（行・実測挙動）を書く。',
         '却下理由が**このリポジトリ固有**（汎用バグでなく「このコードベースでは X が Y を壊す」型＝この設定/歴史的経緯/隠れ依存ゆえ）なら repoSpecific=true（GOTCHA-001学習ループ用）。どのリポジトリでも成り立つ汎用的失敗なら false。',
       ]
         .filter(Boolean)
