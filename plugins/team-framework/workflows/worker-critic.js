@@ -24,7 +24,7 @@
 //   {
 //     final: false,                // 依頼全体の最後の実行だけ true。全タスク合格後に全件テストを1回流す（省略時は流さず regression.status='deferred'）
 //     worktree: false,             // true かつ git管理下なら Worker を worktree 隔離で実行（スコープ外汚染・並列競合を防ぐ）
-//     tasks: [
+//     tasks: [                     // 空配列＋final:true なら、全件テストだけを流す（worktree の取り込み後など）
 //       {
 //         id:    "t1",                 // 一意ID
 //         scope: "○○を実装する",       // やること（スコープ）
@@ -35,7 +35,7 @@
 //         gate:  "normal",             // 任意。検証ゲートの強度。値は "normal"(既定=Critic1回) / "strict"(高stakes=多視点独立検証3レンズ・fail-closed集約) のみ。※実装は runGate()。
 //                                      //   ★ "none" は持たない: ゲートを飛ばせる=「検証は非オプション（後半に入った物は誰の判断でも検証を免れない）」という後半の核心的保証を壊すため。
 //                                      //   ★ 深度でコストを下げない。省く判断は"入口"（SKILL.md 入場基準＝何をWorkflowに入れるか）で行う。strict は検証を"足す"だけ(床=normalは不変)なので不変条件と両立する。乱発しない（既定は normal）。
-//         deps:  []                    // 依存タスクID（任意）
+//                                      //   ★ deps（依存）は未対応。全タスクは同時に走る。依存があるなら起動を分ける（指定するとエラーで返す）。
 //       }
 //     ]
 //   }
@@ -157,12 +157,31 @@ if (typeof worklist === 'string') {
     worklist = null
   }
 }
-worklist = worklist ?? { tasks: [] }
-log(`入力: args type=${typeof args} / tasks=${worklist.tasks?.length ?? 0} / worktree=${!!worklist.worktree}`)
+worklist = worklist ?? {}
+worklist.tasks = worklist.tasks ?? []
+log(`入力: args type=${typeof args} / tasks=${worklist.tasks.length} / worktree=${!!worklist.worktree}`)
 
-if (!worklist.tasks || worklist.tasks.length === 0) {
+if (!Array.isArray(worklist.tasks)) {
+  log('worklist.tasks が配列ではありません。')
+  return { passed: [], flagged: [], failed: [], dropped: [], error: 'invalid-worklist' }
+}
+if (worklist.tasks.length === 0 && !worklist.final) {
   log('worklist が空です。前半(Teams)で分解してから args に渡してください。')
-  return { passed: [], flagged: [], failed: [], error: 'empty-worklist' }
+  return { passed: [], flagged: [], failed: [], dropped: [], error: 'empty-worklist' }
+}
+
+// 依存は未対応。黙って同時に走らせると順序が壊れるので、エージェントを1体も起動する前に止める。
+const withDeps = worklist.tasks.filter((t) => t.deps?.length).map((t) => t.id)
+if (withDeps.length) {
+  log(`deps は未対応: ${withDeps.join(', ')}。依存先を先の起動に分けてください。`)
+  return {
+    passed: [],
+    flagged: [],
+    failed: [],
+    dropped: [],
+    error: 'deps-unsupported',
+    hint: `deps を指定したタスク: ${withDeps.join(', ')}。全タスクは同時に走るため順序を守れない。依存先だけの worklist を先に起動し、合格してから残りを起動する。`,
+  }
 }
 
 // ---- Worker隔離オプション（git管理下で worktree:true のときだけ発火）----
@@ -410,12 +429,14 @@ const results = await pipeline(
 
 // ---- 集約（fan-in）----
 const valid = results.filter(Boolean) // 途中で落ちたitemは null になるため除外
+// 落ちた item を黙って消さない（Worker が結果を返さなかった等）。
+const dropped = worklist.tasks.filter((_, i) => !results[i]).map((t) => t.id)
 // 排他分類（needsRedesign を最優先で拾い、passed/flagged/failed が重複しないようにする）
 const flagged = valid.filter((r) => r.verdict?.needsRedesign) // ← 前半へエスケープ
 const passed = valid.filter((r) => r.verdict?.ok && !r.verdict?.needsRedesign)
 const failed = valid.filter((r) => !r.verdict?.ok && !r.verdict?.needsRedesign)
 
-log(`合格 ${passed.length} / 要再計画 ${flagged.length} / 不合格 ${failed.length}`)
+log(`合格 ${passed.length} / 要再計画 ${flagged.length} / 不合格 ${failed.length} / 結果なし ${dropped.length}`)
 
 // worktree:true で全itemが落ちた（valid=0）なら、worktree生成失敗の可能性が高い（unborn HEAD等）。
 const droppedAll = !!worklist.worktree && valid.length === 0 && worklist.tasks.length > 0
@@ -432,7 +453,7 @@ if (droppedAll) {
 async function runRegression() {
   if (passed.length !== worklist.tasks.length) return { status: 'skipped' }
   if (!worklist.final) return { status: 'deferred' }
-  if (worklist.worktree) return { status: 'pending-merge' }
+  if (worklist.worktree && worklist.tasks.length) return { status: 'pending-merge' }
   const r = await agent(
     [
       'あなたは収集役。合否判定は一切しない。指示されたコマンドを実行し、結果を機械的に圧縮して返すだけ。',
@@ -440,7 +461,7 @@ async function runRegression() {
       UNATTENDED,
       worklist.fullTestCommand
         ? `プロジェクトの全件テスト \`${worklist.fullTestCommand}\` を1回だけ実行する。`
-        : `プロジェクトの全件テストを1回だけ実行する（package.json や pyproject.toml 等から判断）。変更が一部のアプリに閉じているなら、そのアプリの全件でよい。変更ファイル: ${[...new Set(passed.flatMap((p) => [...(p.evidence?.actualChangedFiles || []), ...(p.impl?.changedFiles || [])]))].join(', ')}`,
+        : `プロジェクトの全件テストを1回だけ実行する（package.json や pyproject.toml 等から判断）。変更が一部のアプリに閉じているなら、そのアプリの全件でよい。変更ファイル: ${[...new Set(passed.flatMap((p) => [...(p.evidence?.actualChangedFiles || []), ...(p.impl?.changedFiles || [])]))].join(', ') || '（一覧なし。git の作業ツリーと直近のコミットから判断）'}`,
       LONG_TEST,
       `各コマンドの command と exitCode（生値）を記録する。失敗したときだけ failureExcerpt に、失敗したテスト名の一覧と核心を ${MAX_FAILURE_EXCERPT} 文字以内で入れる。テストが無ければ tests は空配列。`,
     ].join('\n'),
@@ -463,6 +484,8 @@ return {
   passed: passed.map((r) => ({ id: r.task.id, summary: r.impl?.summary, files: r.impl?.changedFiles, confidence: r.verdict?.confidence, ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
   flagged: flagged.map((r) => ({ id: r.task.id, why: r.verdict?.summary, issues: r.verdict?.issues, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
   failed: failed.map((r) => ({ id: r.task.id, issues: r.verdict?.issues, summary: r.verdict?.summary, confidence: r.verdict?.confidence, ...(r.verdict?.repoSpecific ? { repoSpecific: true } : {}), ...(r.sizeNote ? { sizeNote: r.sizeNote } : {}), ...wt(r) })),
+  // 結果を返さずに落ちたタスクのID。未実施として扱い、再実行する。
+  dropped,
   // 全件テストの結果。passed / no-tests 以外なら、まだ完了ではない（SKILL.md「無人で進める」参照）。
   regression,
   // worktree使用時の後片付け案内
