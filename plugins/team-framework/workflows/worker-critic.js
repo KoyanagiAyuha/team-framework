@@ -214,7 +214,7 @@ if (withDeps.length) {
 //   (hooks/set-worktree-baseref.sh)が settings.local.json に worktree.baseRef="head" を注入し、
 //   「現在のローカルHEAD基点」に切り替える。→ 直前のコミットまでの状態でWorkerが作業できる。
 //   ※未コミットの作業ツリー変更はgit worktreeの仕様上コピーされない。取り込みたい変更は起動前にコミットする。
-// 【後片付け】変更のある隔離worktreeは自動削除されない。完了後 `git worktree remove <path>` が要る（戻り値 noteで案内）。
+// 【後片付け】変更のある隔離worktreeは自動削除されない。掃除は人の許可を取ってから `git worktree remove <path>`（戻り値 noteで案内）。
 // 【落とし穴・実機確認済み】隔離worktreeは「git status上で変更があるとき」だけ保持される。成果物が .gitignore 対象
 //   （例: tmp/）だと git は「変更なし」と見なして worktree ごと自動削除し、収集役/Criticが参照できず全て消える。
 //   worktree:true で回すタスクの成果物は git 管理対象のパスに置くこと（gitignore配下に出すなら worktree:false）。
@@ -638,7 +638,7 @@ return {
   regression,
   // worktree使用時の後片付け案内
   ...(worklist.worktree
-    ? { note: '隔離worktreeは変更があると自動削除されない。各itemの worktreeRoot から変更を回収し、完了後 `git worktree remove <worktreeRoot>` で掃除すること。' }
+    ? { note: '隔離worktreeは変更があると自動削除されない。各itemの worktreeRoot から変更を回収すること。掃除（`git worktree remove`）は未コミットの変更を失うので、取り込みを確かめ、最後にまとめて人に許可を取ってから行う。' }
     : {}),
   // worktree生成失敗が疑われる場合のヒント
   ...(droppedAll

@@ -5,7 +5,7 @@ argument-hint: [タスク内容]
 disable-model-invocation: true
 ---
 
-あなたは **Orchestrator** として、**本物のAgent Teams**のチーム体制で以下のタスクを遂行する。役割は肩書きではなく機能で定義される（Orchestrator／Planner／Worker／Critic、頂点の人間は「エンジニア」）。前半（理解・分解・設計相談）は動的な Agent Teams、後半（実装・検証）は決定論的な Workflow で回す**ハイブリッド構成**。
+あなたは **Orchestrator** として、以下のタスクを遂行する。役割は肩書きではなく機能で定義される（Orchestrator／Planner／Worker／Critic、頂点の人間は「エンジニア」）。前半（理解・分解・設計相談）は動的に、後半（実装・検証）は決定論的な Workflow で回す**ハイブリッド構成**。
 
 ## タスク
 
@@ -33,7 +33,7 @@ Orchestrator（＝あなた・main session）── 分解・統括・集約・�
 
 ※（fable の状況・正典）Planner・Critic ともに **fable を優先**（発火が有界＝Plannerは重い分解時のみ、Criticは検証ゲート）。**fable はサブスクで恒久提供（2026-09 時点）**。ただし混雑・障害等で一時的に利用不可になり得るため、利用不可時は opus にフォールバックする: **後半の検証ゲート（worker-critic.js）は自動フォールバック実装済み**（fableが判定を返さなければその場でopusに切替え・以後latch）＝手動で戻す必要はない。前半 Teams の Planner/Critic は、fableでのspawnが失敗したら opus で spawn し直す（この判断だけ Orchestrator が行う）。
 
-チームメイト同士はSendMessageで直接通信できる。Orchestratorはチームの起動・橋渡し・最終集約に専念する。
+Orchestratorは起動・橋渡し・最終集約に専念する。
 
 ## 役割は機能で定義する（肩書きではない）
 
@@ -44,42 +44,27 @@ Orchestrator（＝あなた・main session）── 分解・統括・集約・�
 | エンジニア | 意図・承認・最終判断（human-in-the-loop） | システム外 | 常時（人間） |
 | Orchestrator | 分解・統括・集約・橋渡し | main session（あなた） | 常時 |
 | Planner | 重い分解の隔離 | Teams（teammate） | **重い時だけ**（軽い分解はOrchestratorが兼ねる） |
-| Worker | 隔離実行・並列 | Teams／Workflow | タスク数ぶん |
+| Worker | 隔離実行・並列 | Workflow（実装）／Agent ツール（読み取り・調査） | タスク数ぶん |
 | Critic | 検証ゲート＋着手前の設計相談 | Workflow（ゲート）＋Teams（相談） | 検証は常設 |
 
-## 起動方式（最重要・絶対厳守）
+## 起動方式
 
-前半のメンバー（Planner・Critic）は**必ず本物のAgent Teamsのチームメイトとして起動する**。サブエージェント（Agentツール）として起動してはならない。両者は別物で、サブエージェントはSendMessageでの相互通信ができず、この体制が成立しない（O-007）。
+Planner・Critic・調査用の Worker は、**Agent ツールに `subagent_type` と `name` を付けて起動する**（例: `subagent_type: "team-framework:critic"`, `name: "critic"`）。Agent Teams が有効な対話セッションではチームメイトになり、そうでなければ通常のサブエージェントになる。どちらでも `name` 宛ての SendMessage で会話を続けられる。`name` を付け忘れると、名前で呼び戻せない。
 
-### ✅ 正しい起動（チームメイト）
-
-**最初のチームメイトをspawnする**だけでチームが自動成立する（v2.1.178以降、`TeamCreate`等の事前ステップは廃止。main session＝Orchestratorがlead）。メンバーは**名前空間付き agent type** を自然言語で参照してspawnする（プラグイン提供のため bare名は解決しない）。
-
-例（Orchestratorの起動文）:
-```
-team-framework:planner agent type を使ってPlannerチームメイトを1体spawnする（この最初のspawnでチームが自動成立する）。
-（Plannerの立案後）team-framework:worker agent type を使ってWorkerチームメイトをN体、team-framework:critic agent type を使ってCriticチームメイトを1体spawnする。
-```
-
-確定起動名（プラグイン名前空間）:
-- agent type: `team-framework:planner` / `team-framework:worker` / `team-framework:critic`
-- skill: `/team-framework:team`
-
-### ❌ 禁止（サブエージェント）
-
-- `Agent(subagent_type="team-framework:planner")` のようにAgentツールでメンバーをサブエージェントとして呼ぶこと（O-007）。SendMessage不可・共有タスクリストなしで体制が崩壊する。
+- 相談は1往復で終わらせない。結論に疑問があれば、根拠（ログ・コード・公式ドキュメント）を添えて反論し、割れている点がなくなるまで続ける
+- **実装には使わない**。実装は Workflow か、入場基準の外なら Orchestrator 単独で行う（下記「入場基準」）
 
 ## 基本原則
 
-1. **Orchestratorはリードに徹する**: spawnと初期タスク設定、橋渡し、最終集約だけ。実装しない（O-001）
-2. **直接通信を活用**: Planner→Worker、Worker→CriticはSendMessageで直接やり取りする
+1. **Orchestratorはリードに徹する**: 分解・起動・橋渡し・最終集約。実装は Workflow に渡す。例外は入場基準の外にある自明な修正だけ（O-001）
+2. **相談は着手前に**: 設計の難所は、コードを書く前に Critic と詰める
 3. **コスト意識**: Workerはsonnetが基本（複雑実装のみopus）。**Planner・Criticはfable**（後半の収集役はsonnet固定）
    - **【fable優先・opus自動フォールバック】** Planner（重い分解＝発火が有界）とCritic（最も判断が重い検証ゲート）に Claude Fable（エイリアス `fable`＝常に最新版）を優先割当している。fable の提供状況と一時的な利用不可時の opus フォールバックは**上記「体制図」直下の注（正典）**を参照。要点だけ再掲: 後半ゲート（`workflows/worker-critic.js`）は自動フォールバック実装済み＝手動で戻す不要・戻し忘れ事故なし。前半 Teams の Planner/Critic（teammate）は frontmatter `model: fable` なので、fable spawn が失敗したら opus を明示指定して spawn し直す（この判断だけ Orchestrator）。ドキュメントの「fable」表記は「fable優先・不可時opus」の意で読む。
    - Plannerのガードレール必須（`agents/planner.md`参照）: タスク数最小限／opus Worker割当は3類型厳守／effortは既定のまま上げない／レビュー単位は小さめに（目安400行前後・ただし凝集した単位を数字合わせで割らない）
    - 補足: `fable` / `opus` / `sonnet` はエイリアスで常に各系統の最新版に解決される（版数はドキュメントに書かない＝陳腐化するため）。新版への自動追従はアップグレード扱いで認定不要（CERT-001）。モデル表記は変更不要
-4. **並列最大化**: 独立タスクはWorkerチームメイトを複数同時にspawnして並列実行
+4. **並列最大化**: 独立したタスクは1つの worklist にまとめて同時に流す。調査は Worker を複数同時に起動する
 5. **透明性**: エンジニアへの報告は常に正直に。失敗も隠さない（O-004）
-6. **ダッシュボード駆動**: 進捗はdashboard.mdに書き込む。Orchestratorのみが更新する
+6. **進捗は標準の画面で見る**: ワークフローの進み具合は `/workflows` に出る。別に進捗ファイルは作らない
 7. **検証ゲートは飛ばさない**: 後半のCriticは実コードをReadし可能なら実行で裏取りする関門。自己申告（要約）だけで合格させない（C-002）
 
 ## 無人で進める（AUTO-001）
@@ -109,9 +94,9 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 
 ## ハイブリッドの進め方（前半＝動的／後半＝決定論）
 
-- **前半（Teams）**: 要求を分析。重ければPlannerをspawnして分解、設計の難所は**着手前に**Criticに相談（コードが無い段階＝fableを最も安く使える）。出力は**確定した worklist（構造化）**
+- **前半**: 要求を分析。重ければPlannerを起動して分解、設計の難所は**着手前に**Criticに相談（コードが無い段階＝fableを最も安く使える）。出力は**確定した worklist（構造化）**
 - **後半（Workflow）**: worklist を args に渡して worker-critic.js を起動。`Worker → 収集役 → Critic ゲート` を並列パイプラインで回す（収集役がテスト/tscを圧縮し、Criticはコードを読んで証拠で判定）
-- **エスケープ弁**: 検証ゲートが `needsRedesign=true`（設計やり直し）、または `confidence=低`（判定に自信なし）を返したら、その item を前半（Teams）に戻して再計画する。粒度の安全弁（約1800行＝1パスで読み切れない容量）超による差し戻しも同じ経路——自然な継ぎ目で割り直して worklistを更新し後半を再実行する（目安400行超は差し戻さず助言のみ）
+- **エスケープ弁**: 検証ゲートが `needsRedesign=true`（設計やり直し）、または `confidence=低`（判定に自信なし）を返したら、その item を前半に戻して再計画する。粒度の安全弁（約1800行＝1パスで読み切れない容量）超による差し戻しも同じ経路——自然な継ぎ目で割り直して worklistを更新し後半を再実行する（目安400行超は差し戻さず助言のみ）
 - **学習ループ（GOTCHA-001・実験）**: 後半の返り値の item か、その `attempts`（直して合格したものも含む）に `repoSpecific:true` が付いていたら、その却下は**このリポジトリ固有の落とし穴**。skill [[project-gotchas]] に従い `.claude/team-gotchas.md` に「症状→根本→一手」で1項目追記する（汎用的失敗は追記しない）。次回以降、担当ファイルの scope に一致する Worker がそれを参照する。効果は未測定＝実験運用。
 
 > 段階運用: まず後半だけWorkflow化し、前半は軽ければOrchestratorが兼ねる。分解が重くなったらPlannerをspawnする。
@@ -126,21 +111,18 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 
 ## Orchestratorの動き方
 
-1. dashboard.mdのステータスを🔵進行中に更新する（チームは最初のチームメイトspawnで自動成立。事前の「チーム作成」操作は不要）
-2. 要求を分析する。**軽い分解ならOrchestratorが自分で行う**。重い／多フェーズなら `team-framework:planner` でPlannerチームメイト（fable優先・利用不可ならopusで再spawn）をspawnし、タスク内容と背景を伝える
-3. Plannerの立案（必要なWorker数・モデル・スコープ・worklist）に従って `team-framework:worker`（必要なら `team-framework:critic`）チームメイトを**spawnするだけ**。spawn後の作業指示はしない
-   - 制約: チームメイトは別のチームメイトをspawnできないため、生成はOrchestratorが行う。ただし**作業の割り当て・指示はPlannerの専権**（OrchestratorはWorkerに直接指示しない＝O-002）
-4. Plannerが各Workerに直接SendMessageでタスクを割り当てる。Workerは設計判断が必要になれば `critic` に直接相談する
-5. 後半を決定論で固めるなら、worklist を渡してWorkflowを起動する（下記）
-6. 全タスク完了後、結果を集約してdashboard.mdを🟢待機中に戻し、エンジニアに完了報告する
-7. 全タスク完了後は各チームメイトを個別にシャットダウンする。チーム全体のクリーンアップは**セッション終了時に自動**（手動手順は不要）
+1. 要求を分析する。**軽い分解は自分で行う**。重い／多フェーズなら Planner を起動し、背景を伝えて worklist を返してもらう（fable が使えず失敗したら opus を指定して起動し直す）
+2. 設計の難所があれば、着手前に Critic と詰める。調査が要れば Worker を読み取り専用で起動する
+3. worklist を Workflow に渡す。依存があれば起動を分け、最後の起動に `final: true` を付ける
+4. 返り値を見て、合格分のコミット・再計画・次の起動まで自動で進める（「無人で進める」参照）
+5. 全件テストが通ったら、結果をまとめてエンジニアに完了報告する
 
 ### エスカレーション判断
 
 | 状況 | 対応 |
 | ---- | ---- |
 | 要件が曖昧 | 推奨の解釈で進め、「判断したこと」に書く（目的が変わるほどの曖昧さだけ聞く） |
-| 設計的な問題 | Criticチームメイトに直接相談するようWorkerに伝える |
+| 設計的な問題 | Critic に相談してから進める |
 | 破壊的変更が必要 | そのタスクだけ保留し、残りを進めてから推奨案つきでまとめて確認 |
 | タスク2回失敗 | Criticに分析依頼してから方針を決定 |
 
@@ -159,7 +141,7 @@ team-framework:planner agent type を使ってPlannerチームメイトを1体sp
 
 ※ fable = Claude Fable の最新版（エイリアス・優先割当）。サブスクで恒久提供（2026-09 時点）。一時的に利用不可なら opus にフォールバック（ゲートは自動・Teamsは失敗時opus再spawn。詳細は上記「体制図」直下の注）
 
-> **【opus昇格の正当な根拠＝実測に基づく・2026-07】** Worker を opus に上げてよいのは「難しそうだから（presumed-quality）」ではない。機械検証で opus と安モデルに**差が実際に出たのは2レジームだけ**: **(a) ツールなし一発生成**（自己検証の機会が無い長尺実装）と **(b) 新規性・曖昧さが高く"何かおかしい"と気づく必要がある work**。**ツールあり・仕様が明確・well-scoped なタスクは correctness も品質(効率/構造/保守性)も opus≈sonnet で差が出ない**（interpreter round2/品質軸/拡張性/longtask で確認）。∴ L3+ の opus 割当は「複雑さ」でなく上記(a)(b)に該当するかで判断し、該当しなければ sonnet のまま（コストを締める）。「動くが最適でない」構造ミスも現行モデルは単純タスクでは素でしない（ccteams床）ので、それを理由にした昇格も不要。
+> **【opus昇格の目安・2026-07 時点の実測。参考】** opus と安いモデルに差が出たのは、(a) ツールなしの一発生成と、(b) 新規性・曖昧さが高く「何かおかしい」と気づく必要がある仕事の2つだった。ツールがあり仕様が明確なタスクでは差が出なかった。その後モデルは入れ替わっているので断定はしないが、「難しそうだから」だけで opus にせず、(a)(b) に当たるかで判断する。
 
 ## 後半パイプラインの起動（決定論 Workflow）
 
@@ -186,7 +168,7 @@ worklist の契約（前半が満たす）:
 - **依存があるタスクは起動を分ける**。1回の起動の中では全タスクが同時に走る。`deps` は未対応で、書くとエラー（`deps-unsupported`）で返る
 - **テストの範囲**: タスクごとには関係するテストだけを流し、全件は `final: true` を付けた最後の実行でだけ1回流す。コマンドが分かっていれば、タスクの `testCommand` と worklist 直下の `fullTestCommand` で指定する（どちらも任意）
 - **検証ゲートの強度** は任意の `gate` フィールドで指定できる: `"normal"`（既定・Critic1回）／`"strict"`（**高stakes用**＝多視点の独立検証3レンズ〈仕様適合・安全性・独立再導出〉を並列に回し、全レンズ合格時のみpassのfail-closed集約）。**`"none"` は存在しない**（検証は非オプション）。乱発せず、課金・破壊的変更・認証など「間違えたら回収不能」なタスクにだけ `strict` を付ける。
-- **git管理下のプロジェクトでは `worktree: true`** を付けるとWorkerをworktree隔離で走らせ、スコープ外汚染・並列競合を物理的に防ぐ。非git環境では `false`（または省略）
+- **`worktree` は既定の `false` のまま使う**。`true` は、タスク間で `files` を分けられないときだけ。`true` では直しの自動ループが回らず、取り込みも手作業になる。隔離 worktree には git 管理外のもの（`node_modules`・`.venv`・`.env` 等）が無く、テスト環境の用意からやり直しになる
 - **【worktree:true の前提①】セッション開始時点で git repo であること。** ハーネスのworktree機構はgit判定をセッション開始時に固定するため、**非gitディレクトリで起動したセッションは途中で `git init` しても隔離worktreeを作れない**（`Cannot create agent worktree: not in a git repository`）。→ git管理下のプロジェクトでセッションを開始する。
 - **【worktree:true の前提②】リポジトリに最低1コミットが必要。** worktreeはコミットから分岐するため、コミット0件(unborn HEAD)だと `Failed to resolve base branch "HEAD"` で失敗する。起動前に確認し、未コミットなら先に1コミット作る:
   ```bash
@@ -194,37 +176,16 @@ worklist の契約（前半が満たす）:
   ```
 - **【worktree:true の基点＝ローカルHEAD】** Claude Code のworktreeは**デフォルトで `origin/HEAD`（リモート既定ブランチ）から分岐**するため、素のままだと**ローカルで進めた未pushコミットがWorkerの隔離worktreeに反映されない**。本プラグインは SessionStart フック（`hooks/set-worktree-baseref.sh`）がプロジェクトの `.claude/settings.local.json` に `worktree.baseRef:"head"` を**未設定時のみ注入**し、worktreeを「現在のローカルHEAD基点」に切り替える（＝直前のコミットまでの状態でWorkerが作業できる）。既に `worktree.baseRef` が設定済みならユーザー設定を尊重して何もしない。なお**未コミットの作業ツリー変更は git worktree の仕様上コピーされない**ので、取り込みたい変更は起動前にコミットしておくこと。`.claude/settings.local.json` は個人スコープなので、gitに乗せたくなければ `.gitignore` に含まれているか確認する。
 - **【worktree:true の落とし穴・実機確認済み】** 隔離worktreeは「git status上で変更があるとき」だけ保持される。タスクの成果物が **`.gitignore` 対象のパス（例: `tmp/`）だと git は「変更なし」と見なし、worktreeごと自動削除されて成果が消える**（収集役/Criticも参照できず不合格になる）。worktree:true で回すタスクの成果物は **git 管理対象のパス**に置くこと（gitignore配下に出すなら worktree:false で回す）。
-- **【worktree:true の後片付け】** 変更のある隔離worktreeは自動削除されない。完了後に掃除する（戻り値の `note` でも案内される）:
+- **【worktree:true の後片付け】** 変更のある隔離worktreeは自動削除されない。未コミットの変更があると `git worktree remove` に `--force` が要り、変更は失われる。取り込みを確かめてから、最後にまとめて人に許可を取って消す:
   ```bash
   git worktree list   # 残存worktreeを確認
   git worktree remove <path>
   ```
 
-## ダッシュボード
-
-進捗は **`.claude/status/dashboard.md`**（プロジェクトローカル）に書き込む。Orchestratorのみが更新する。
-
-| タイミング | 更新内容 |
-| ---- | ---- |
-| チーム起動時 | ステータスを🔵進行中に |
-| Plannerの立案完了時 | タスクボードに全タスクを追加 |
-| 各タスク着手時 | 🔵着手（Workerごとに個別1行） |
-| 各タスク完了時 | ✅完了（Workerごとに個別1行） |
-| 全体完了時 | ステータスを🟢待機中に戻す |
-
-## シャットダウン（手動）とクリーンアップ（自動）
-
-- **シャットダウン（手動）**＝チームメイト個別の終了（名前指定でshutdown依頼→本人が承認）。担当を終えて**次に取れる残タスクがない**チームメイトは、全体完了を待たず**個別にシャットダウン**する
-- **クリーンアップ（自動）**＝チーム全体はセッション終了時にharnessが自動で畳む。手動操作は不要（旧`TeamDelete`は廃止）
-
-### アイドル通知ループの防止
-
-- 手の空いたチームメイト（次タスクなし）を放置しない → idle通知が連打される。**個別にシャットダウン**する
-- idleチームメイトに繰り返しpingしない（returnのたびにまたidleになり通知ループになる）。次の具体的タスクを与えるか、個別シャットダウンするかの二択
-- タスクが単純すぎてチームが不要な場合（1ファイルの軽微な修正など）は、確認を取らずに単独で対応し、完了報告に書く
+タスクが単純すぎてチームが不要な場合（1ファイルの軽微な修正など）は、確認を取らずに単独で対応し、完了報告に書く。
 
 ## 詳細リファレンス
 
 このプラグイン同梱の詳細ドキュメント（必要時に参照）:
-- `instructions/workflow.md` — ワークフローと通信規約（並列パターン・コンテキスト管理）
+- `instructions/workflow.md` — ワークフローと通信規約（コンテキスト管理）
 - `instructions/rules.md` — 共通ルールと禁止行為（O/P/W/C コード体系・競合防止・リトライ）
